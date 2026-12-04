@@ -200,6 +200,19 @@ const ReaderSettings = ({ isOpen, onClose, settings, updateSetting, resetSetting
                                     ]}
                                 />
 
+                                {/* Only does anything in books that mark their
+                                    sentences; see docs/reading-markers.md. */}
+                                <Dropdown
+                                    label="Sentence per Line"
+                                    value={settings.sentenceLines}
+                                    onChange={(v) => updateSetting('sentenceLines', v)}
+                                    options={[
+                                        { value: 'auto', label: 'Auto (small screens)' },
+                                        { value: 'on', label: 'Always' },
+                                        { value: 'off', label: 'Off' },
+                                    ]}
+                                />
+
                                 <Toggle
                                     label="Two Pages (Landscape)"
                                     value={settings.twoPageLayout}

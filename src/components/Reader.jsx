@@ -20,7 +20,7 @@ import {
     getLocationsCache,
     saveLocationsCache,
 } from '../services/db';
-import { useReaderSettings } from '../hooks/useReaderSettings';
+import { useReaderSettings, wantsSentenceLines, SENTENCE_LINES_CLASS } from '../hooks/useReaderSettings';
 import { loadFont, installFont } from '../utils/fonts';
 import ReaderSettings from './ReaderSettings';
 import TableOfContents from './TableOfContents';
@@ -29,17 +29,18 @@ import RSVPOverlay from './RSVPOverlay';
 // Signature of the settings that actually affect typography/layout. Used to
 // avoid re-paginating the book when an unrelated setting (e.g. RSVP speed)
 // changes.
-const computeStyleSig = (s) => JSON.stringify([
+const computeStyleSig = (s, sentenceLines) => JSON.stringify([
     s.colorTheme, s.fontType, s.fontSize, s.fontWeight,
-    s.lineSpacing, s.textAlignment, s.pageMargins,
+    s.lineSpacing, s.textAlignment, s.pageMargins, Boolean(sentenceLines),
 ]);
 
 // Put the reader typography into one section document. The selected font goes
 // in first, already decoded (see utils/fonts), so the layout these styles
 // trigger -- the one epub.js paginates and finds the position in -- is in the
 // real font rather than a fallback that reflows when the font arrives.
-const styleSection = (doc, css, fontType) => {
+const styleSection = (doc, css, fontType, sentenceLines) => {
     installFont(doc, fontType);
+    doc.body?.classList.toggle(SENTENCE_LINES_CLASS, Boolean(sentenceLines));
     let styleEl = doc.getElementById('reader-custom-styles');
     if (!styleEl) {
         styleEl = doc.createElement('style');
@@ -47,6 +48,41 @@ const styleSection = (doc, css, fontType) => {
         doc.head.appendChild(styleEl);
     }
     styleEl.textContent = css;
+};
+
+// The same position without its text step: 'epubcfi(/6/14!/4/2/10/1:345)'
+// becomes 'epubcfi(/6/14!/4/2/10)', the element that text sits in.
+const paragraphCfi = (cfi) => {
+    const match = /^(epubcfi\(.+)\/\d*[13579](?:\[[^\]]*\])?:\d+(?:~[\d.]+)?(?:\[[^\]]*\])?\)$/.exec(cfi || '');
+    return match ? `${match[1]})` : null;
+};
+
+// Whether a CFI still points at something in its section of the book. Asked
+// of the section's own document before anything is displayed: epub.js does
+// not reject display() for a CFI it cannot place, it throws from inside its
+// render queue and the reader is left at the top of the chapter. True when it
+// cannot be checked, so a position is only ever abandoned on evidence.
+const cfiResolves = async (book, cfi) => {
+    let section = null;
+    try {
+        const parsed = new EpubCFI(cfi);
+        section = book?.spine?.get(parsed.spinePos);
+        if (!section) return true;
+        const root = await section.load(book.load.bind(book));
+        const doc = root?.ownerDocument;
+        if (!doc) return true;
+        try {
+            const range = parsed.toRange(doc);
+            if (!range) return false;
+            const node = range.startContainer;
+            const length = node.nodeType === Node.TEXT_NODE ? node.textContent.length : node.childNodes.length;
+            return range.startOffset <= length;
+        } catch {
+            return false;
+        }
+    } catch {
+        return true;
+    }
 };
 
 const Reader = () => {
@@ -127,7 +163,26 @@ const Reader = () => {
     getEpubStylesRef.current = getEpubStyles;
     const fontTypeRef = useRef(settings.fontType);
     fontTypeRef.current = settings.fontType;
-    const styleSigRef = useRef(computeStyleSig(settings));
+    // Whether each sentence gets its own line. On 'auto' that follows the
+    // width of the screen, read a little after it settles: the resize handler
+    // below re-lays the book out first, and this then restyles it in place.
+    const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+    useEffect(() => {
+        let timer;
+        const onResize = () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => setViewportWidth(window.innerWidth), 450);
+        };
+        window.addEventListener('resize', onResize);
+        return () => {
+            window.removeEventListener('resize', onResize);
+            clearTimeout(timer);
+        };
+    }, []);
+    const sentenceLines = wantsSentenceLines(settings, viewportWidth);
+    const sentenceLinesRef = useRef(sentenceLines);
+    sentenceLinesRef.current = sentenceLines;
+    const styleSigRef = useRef(computeStyleSig(settings, sentenceLines));
 
     // Fraction of the whole book that one screen page spans. Calibrated once
     // per layout (open / font change / fold) and frozen while reading, so the
@@ -296,7 +351,15 @@ const Reader = () => {
     // early. Display, then step forward when the first real character is on
     // the next page. The step runs under the reflow guard, so it isn't saved
     // as navigation; the UI is updated here instead.
-    const landOnCfi = useCallback(async (rendition, cfi) => {
+    const landOnCfi = useCallback(async (rendition, savedCfi) => {
+        let cfi = savedCfi;
+        // A position saved before the book's paragraphs were restructured
+        // (sentences marked, say) names a text node that is no longer there.
+        // Its paragraph still is, so go to the start of that, which is at
+        // most a paragraph away, instead of the top of the chapter.
+        if (typeof cfi === 'string' && !(await cfiResolves(rendition.book, cfi))) {
+            cfi = paragraphCfi(cfi) || cfi;
+        }
         await rendition.display(cfi);
         if (rendition.settings?.flow === 'scrolled') return;
         let x = null;
@@ -451,7 +514,7 @@ const Reader = () => {
                 rendition.hooks.content.register((contents) => {
                     const doc = contents.document;
                     if (!doc) return;
-                    styleSection(doc, getEpubStylesRef.current(), fontTypeRef.current);
+                    styleSection(doc, getEpubStylesRef.current(), fontTypeRef.current, sentenceLinesRef.current);
                 });
 
                 // Handle location changes
@@ -633,7 +696,7 @@ const Reader = () => {
                     viewMode: settings.viewMode,
                     twoPageLayout: settings.twoPageLayout,
                 };
-                styleSigRef.current = computeStyleSig(settings);
+                styleSigRef.current = computeStyleSig(settings, sentenceLinesRef.current);
 
             } catch (err) {
                 console.error('Failed to initialize reader:', err);
@@ -726,7 +789,7 @@ const Reader = () => {
         // Only re-style/re-paginate when a setting that affects typography
         // actually changed. This stops unrelated changes — most importantly
         // adjusting the RSVP speed mid-read — from re-paginating the book.
-        const sig = computeStyleSig(settings);
+        const sig = computeStyleSig(settings, sentenceLines);
         if (sig === styleSigRef.current) return;
 
         const rendition = renditionRef.current;
@@ -752,7 +815,7 @@ const Reader = () => {
 
             // Apply styles to current content
             rendition.getContents().forEach((c) => {
-                if (c.document) styleSection(c.document, getEpubStyles(), settings.fontType);
+                if (c.document) styleSection(c.document, getEpubStyles(), settings.fontType, sentenceLines);
             });
 
             // Force re-display at current position so epub.js re-paginates
@@ -785,7 +848,7 @@ const Reader = () => {
         });
 
         return () => { cancelled = true; };
-    }, [settings, getEpubStyles, themeColors, updatePageCount, beginReflow, endReflow, landOnCfi]);
+    }, [settings, sentenceLines, getEpubStyles, themeColors, updatePageCount, beginReflow, endReflow, landOnCfi]);
 
     // Navigation functions with debouncing
     const goNext = useCallback(() => {
@@ -1379,6 +1442,8 @@ const Reader = () => {
                 onStopAtImage={handleRSVPStopAtImage}
                 onProgress={handleRSVPProgress}
                 onCloseWithPosition={handleRSVPCloseWithPosition}
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={toggleFullscreen}
             />
         </div>
     );

@@ -19,6 +19,9 @@ so reading keeps working offline.
 - Adjustable WPM, with longer pauses after sentences, clauses, hyphenated and long words (each tunable).
 - Starts from the word you tap on the page, follows you across pages and chapters, and puts you back on the page where you stopped.
 - Pauses at images so you don't miss them.
+- Chapter titles are shown whole and held long enough to read; lists, tables and anything a book marks as a card are shown as plain text until you tap Next.
+- Names like "Mr. Dursley" and marked phrases like "You-Know-Who" appear as one group; a word too long for the screen is shrunk to fit instead of cut off.
+- Hide the controls for a clean screen (tap to pause), go fullscreen, and on a phone held sideways the controls shrink to a single row.
 
 **Reader**
 - Font, size, weight, line spacing, margins, alignment and colour themes, including OLED black.
@@ -26,6 +29,7 @@ so reading keeps working offline.
 - Paginated or scrolling, two-page spread in landscape, fullscreen.
 - Kindle-style taps on mobile: left/right edge turns the page, middle or top shows the controls.
 - Page X of Y for *your* screen and font, updated when you fold/unfold a foldable or rotate.
+- Sentence per line: on a narrow screen or with a large font, each sentence starts on its own line (in books that mark their sentences).
 - Table of contents, progress slider, keyboard shortcuts.
 
 **Audiobooks**
@@ -40,6 +44,14 @@ so reading keeps working offline.
 - Accounts for everyone in the house: one shared library, separate reading progress per person.
 - Reading position and read-state sync between devices: push and pull, or a full library sync.
 - Installable PWA that works offline once a book is on the device.
+
+## Reading markers
+
+A book can carry small hints about how it should be read: which blocks are titles or cards, which phrases are one unit, where its sentences are. They are plain attributes in the EPUB's HTML, and other readers ignore them. [docs/reading-markers.md](docs/reading-markers.md) describes the format, and `tools/mark_book.mjs` adds the markers to any EPUB:
+
+```bash
+node tools/mark_book.mjs book.epub --in-place --config markers.json
+```
 
 ## Self-hosting
 

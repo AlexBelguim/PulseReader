@@ -14,6 +14,9 @@ const defaultSettings = {
     textAlignment: 'original', // 'original' | 'left' | 'justify'
     twoPageLayout: false,
     pageMargins: true,
+    // One sentence per line, in books whose sentences are marked (docs/reading-markers.md):
+    // 'auto' (when lines are short: a phone, a big font) | 'on' | 'off'
+    sentenceLines: 'auto',
 
     // RSVP Settings
     rsvpSpeed: 300, // WPM 100-1000
@@ -52,6 +55,36 @@ const fontFamilies = {
     comfortaa: "'Comfortaa', system-ui, sans-serif",
     opendyslexic: "'OpenDyslexic', system-ui, sans-serif",
 };
+
+// A sentence the book has marked, and the class the reader puts on <body>
+// when each one should start on its own line.
+export const SENTENCE_CLASS = 'pr-s';
+export const SENTENCE_LINES_CLASS = 'pr-sentence-lines';
+
+// Fewer characters than this on a line and a paragraph turns into a dense
+// block: a sentence wraps three or four times and the next one starts
+// mid-line. That is when 'auto' gives each sentence a line of its own. Every
+// phone held upright is under it at the normal font size (430px wide gives
+// about 45), a tablet only with a large font.
+const SHORT_LINE_CHARS = 50;
+
+/**
+ * Whether sentences get a line each, for these settings on a screen this wide.
+ *
+ * @param {object} settings reader settings
+ * @param {number} viewportWidth CSS px
+ * @returns {boolean}
+ */
+export function wantsSentenceLines(settings, viewportWidth) {
+    if (settings.sentenceLines === 'on') return true;
+    if (settings.sentenceLines !== 'auto') return false;
+    // epub.js lays two pages side by side from 800px up.
+    const columns = settings.twoPageLayout && viewportWidth >= 800 ? 2 : 1;
+    const textWidth = viewportWidth / columns - (settings.pageMargins ? 40 : 0) - 32;
+    // About half an em a character, at 16px for 100%.
+    const charWidth = 16 * (settings.fontSize / 100) * 0.5;
+    return textWidth / charWidth < SHORT_LINE_CHARS;
+}
 
 export const useReaderSettings = () => {
     const [settings, setSettings] = useState(() => {
@@ -136,6 +169,17 @@ export const useReaderSettings = () => {
         height: auto !important;
       }
       
+      /* One sentence per line. Only in books that mark their sentences,
+         and only while the reader has put the class on <body>. */
+      body.${SENTENCE_LINES_CLASS} .${SENTENCE_CLASS} {
+        display: block !important;
+        text-indent: 0 !important;
+        margin: 0 !important;
+        /* Padding, not margin: a margin is dropped where a paragraph runs
+           over to the next page, and the gap went missing at the top. */
+        padding: 0 0 0.45em !important;
+      }
+
       /* Selection styling */
       ::selection {
         background: rgba(100, 181, 246, 0.3) !important;

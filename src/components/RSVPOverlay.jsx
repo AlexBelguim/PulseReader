@@ -16,7 +16,24 @@ import {
     FastForward,
     ChevronsLeft,
     ChevronsRight,
+    Maximize,
+    Minimize,
+    ChevronDown,
+    ChevronUp,
 } from 'lucide-react';
+import { blockKind, cardLines, fitFontSize, unitWait, waitOf } from '../utils/readingMarkers';
+
+// Whether the reader last had the controls hidden. Remembered, since someone
+// who reads with a clean screen wants it clean the next time too.
+const CONTROLS_HIDDEN_KEY = 'pulse-rsvp-controls-hidden';
+
+function readControlsHidden() {
+    try {
+        return localStorage.getItem(CONTROLS_HIDDEN_KEY) === '1';
+    } catch {
+        return false;
+    }
+}
 
 /**
  * RSVPOverlay - Rapid Serial Visual Presentation speed reading mode
@@ -25,6 +42,10 @@ import {
 // Extra delay (ms) applied to the first word of a new chapter so crossing a
 // section boundary feels like a brief breath rather than an abrupt jump.
 const CHAPTER_PAUSE_MS = 1200;
+
+// A title stays up this long plus a per-word share, so a one-word title is
+// not gone before the eye has found it.
+const TITLE_HOLD_MS = 1200;
 
 // Smaller than this (CSS px, either side) is decoration, not an illustration:
 // gaiji (characters set as inline images in Japanese light novels), scene-break
@@ -133,6 +154,8 @@ const RSVPOverlay = ({
     onToneChange,
     onProgress,
     onCloseWithPosition,
+    isFullscreen = false,
+    onToggleFullscreen,
 }) => {
     // State
     const [words, setWords] = useState([]);
@@ -154,14 +177,21 @@ const RSVPOverlay = ({
 
     // Settings State
     const [showSettings, setShowSettings] = useState(false);
+    const [controlsHidden, setControlsHidden] = useState(readControlsHidden);
     const [sentenceEndMultiplier, setSentenceEndMultiplier] = useState(2.5);   // . ! ?
     const [clauseMultiplier, setClauseMultiplier] = useState(1.5);             // , ; :
     const [dashMultiplier, setDashMultiplier] = useState(1.3);                 // hyphenated words
     const [nameMultiplier, setNameMultiplier] = useState(1.0);                 // capitalized words (names)
     const [longWordMultiplier, setLongWordMultiplier] = useState(1.05);        // per char over 6
+    const [titleMultiplier, setTitleMultiplier] = useState(2.5);               // chapter titles, per word
 
     // Refs
     const timerRef = useRef(null);
+    const isPlayingRef = useRef(false);
+    isPlayingRef.current = isPlaying;
+    // Whether reading carries on by itself after the stop it is paused on:
+    // yes when playback ran into it, no when the reader skipped onto it.
+    const autoResumeRef = useRef(false);
     const wordsRef = useRef([]);
     const wordElementsRef = useRef([]);
     const lastWordBeforeImageRef = useRef(null);
@@ -169,6 +199,7 @@ const RSVPOverlay = ({
     const currentCfiRef = useRef(null); // Track current CFI for page navigation
     const textNodesRef = useRef([]); // Track text nodes for CFI generation
     const wordOffsetsRef = useRef([]); // Char offset of each word within its text node
+    const wordMetaRef = useRef([]); // { unit, wait } for each word, from the book's markers
     // Image stops the reader has already been shown and dismissed, so passing
     // one again (or scrubbing back over it) does not re-trigger the pause.
     const dismissedStopsRef = useRef(new Set());
@@ -195,9 +226,10 @@ const RSVPOverlay = ({
     const prevWordEndedSentenceRef = useRef(true); // true at start = first word of text
 
     // Calculate delay for specific word (punctuation, dashes, names, and length handling)
-    const getWordDelay = useCallback((word) => {
+    const getWordDelay = useCallback((word, meta) => {
         const base = getBaseInterval();
         if (!word) return base;
+        const unit = Boolean(meta?.unit);
 
         let multiplier = 1;
         const lastChar = word.slice(-1);
@@ -214,7 +246,7 @@ const RSVPOverlay = ({
         }
 
         // Dash/hyphen multiplier for compound words (e.g., "well-known")
-        if (dashMultiplier > 1 && (word.includes('-') || word.includes('—') || word.includes('–'))) {
+        if (!unit && dashMultiplier > 1 && (word.includes('-') || word.includes('—') || word.includes('–'))) {
             multiplier *= dashMultiplier;
         }
 
@@ -231,11 +263,11 @@ const RSVPOverlay = ({
 
         // Length multiplier: per-char increase for every character over 6
         const shownLength = displayWord(word).length;
-        if (longWordMultiplier > 1 && shownLength > 6) {
+        if (!unit && longWordMultiplier > 1 && shownLength > 6) {
             multiplier *= (1 + (shownLength - 6) * (longWordMultiplier - 1));
         }
 
-        return Math.round(base * multiplier);
+        return Math.round(base * multiplier * (meta?.wait || 1));
     }, [getBaseInterval, sentenceEndMultiplier, clauseMultiplier, dashMultiplier, nameMultiplier, longWordMultiplier]);
 
     // Determine the visible range of the current page using rendition.currentLocation()
@@ -334,6 +366,9 @@ const RSVPOverlay = ({
                             if (tag === 'img' || tag === 'image' || tag === 'svg') {
                                 return NodeFilter.FILTER_ACCEPT;
                             }
+                            // A title, a card or something to skip: taken as
+                            // a whole below instead of word by word.
+                            if (blockKind(node)) return NodeFilter.FILTER_ACCEPT;
                             return NodeFilter.FILTER_SKIP;
                         }
                         if (node.nodeType === Node.TEXT_NODE) {
@@ -348,9 +383,27 @@ const RSVPOverlay = ({
             );
 
             let node;
+            // The block just taken whole. The walker still visits what is
+            // inside it, and none of that is read a second time.
+            let takenWhole = null;
             while ((node = walker.nextNode())) {
+                if (takenWhole) {
+                    if (takenWhole.contains(node)) continue;
+                    takenWhole = null;
+                }
                 if (node.nodeType === Node.ELEMENT_NODE) {
                     const tag = node.tagName?.toLowerCase();
+                    const kind = blockKind(node);
+                    if (kind) {
+                        takenWhole = node;
+                        if (kind === 'skip') continue;
+                        const lines = cardLines(node);
+                        if (!lines.length) continue;
+                        extractedWords.push({ text: '__STOP__', isImage: true, kind, lines, wait: waitOf(node) });
+                        elements.push({ parent: node.parentElement, isImage: true });
+                        textNodes.push(null);
+                        continue;
+                    }
                     // Light novels wrap most illustrations as <svg><image href>.
                     // Use the <image> inside (the walker visits it next): an
                     // svg serialised on its own can't load the picture it
@@ -383,10 +436,24 @@ const RSVPOverlay = ({
                 const raw = node.textContent;
                 if (!raw || !raw.trim()) continue;
 
+                const wait = waitOf(node.parentElement);
+                // A unit is read as one group ("You-Know-Who"). Its text is
+                // the raw slice at its offset, like any other word, so the
+                // CFI builder treats it no differently.
+                if (node.parentElement?.closest('[data-rsvp="unit"]')) {
+                    const offset = raw.search(/\S/);
+                    const text = raw.slice(offset).replace(/\s+$/, '');
+                    const explicit = node.parentElement.closest('[data-rsvp-wait]');
+                    extractedWords.push({ text, isImage: false, offset, unit: true, wait: explicit ? wait : unitWait(text) });
+                    elements.push({ parent: node.parentElement, isImage: false });
+                    textNodes.push(node);
+                    continue;
+                }
+
                 // Each word carries the offset it actually sits at, so the CFI
                 // builder never has to search for it by value. See tokenize.js.
                 for (const { text: w, offset } of tokenizeWithOffsets(raw)) {
-                    extractedWords.push({ text: w, isImage: false, offset });
+                    extractedWords.push({ text: w, isImage: false, offset, unit: false, wait });
                     elements.push({ parent: node.parentElement, isImage: false });
                     textNodes.push(node);
                 }
@@ -408,7 +475,8 @@ const RSVPOverlay = ({
                 // The same picture twice in a row is one illustration (an
                 // <img> fallback next to its <svg>, say), not two stops.
                 if (prev && prev.wordIndex === textCountSoFar && src && prev.src === src) continue;
-                imageStops.push({ id: imageStops.length, wordIndex: textCountSoFar, src });
+                const { kind = 'image', lines = null, wait = 1 } = extractedWords[i];
+                imageStops.push({ id: imageStops.length, wordIndex: textCountSoFar, src, kind, lines, wait });
             } else {
                 textCountSoFar++;
             }
@@ -421,8 +489,11 @@ const RSVPOverlay = ({
         const displayOffsets = textOnly.map(w => w.offset);
         const displayElements = elements.filter(e => !e.isImage);
         const displayTextNodes = textNodes.filter((_, i) => !extractedWords[i]?.isImage);
+        // Parallel to displayWords: whether the word is a marked unit, and how
+        // much longer than usual to stay on it.
+        const displayMeta = textOnly.map(w => ({ unit: Boolean(w.unit), wait: w.wait || 1 }));
 
-        return { displayWords, displayOffsets, displayElements, displayTextNodes, imageStops };
+        return { displayWords, displayOffsets, displayElements, displayTextNodes, displayMeta, imageStops };
     }, []);
 
     // Extract the current section (whole chapter) and choose the starting word.
@@ -456,7 +527,7 @@ const RSVPOverlay = ({
             // begin at the on-screen position rather than the top of the chapter.
             const visibleRange = getVisibleRange();
 
-            const { displayWords, displayOffsets, displayElements, displayTextNodes, imageStops } =
+            const { displayWords, displayOffsets, displayElements, displayTextNodes, displayMeta, imageStops } =
                 extractWordsFromContents(contents);
 
             // No "current stop" pointer to prime -- the stop to pause at is
@@ -467,6 +538,7 @@ const RSVPOverlay = ({
             wordElementsRef.current = displayElements;
             textNodesRef.current = displayTextNodes;
             wordOffsetsRef.current = displayOffsets;
+            wordMetaRef.current = displayMeta;
             setWords(displayWords);
 
             // Determine starting word index
@@ -565,7 +637,8 @@ const RSVPOverlay = ({
         ) || null
     ), []);
 
-    const pauseAtStop = useCallback((stop) => {
+    const pauseAtStop = useCallback((stop, resume = isPlayingRef.current) => {
+        autoResumeRef.current = resume;
         setIsPlaying(false);
         setStoppedAtImage(true);
         setActiveStop(stop);
@@ -614,7 +687,7 @@ const RSVPOverlay = ({
                 return;
             }
 
-            const { displayWords, displayOffsets, displayElements, displayTextNodes, imageStops } =
+            const { displayWords, displayOffsets, displayElements, displayTextNodes, displayMeta, imageStops } =
                 extractWordsFromContents(contents);
 
             imageStopPointsRef.current = imageStops;
@@ -636,6 +709,7 @@ const RSVPOverlay = ({
             wordElementsRef.current = displayElements;
             textNodesRef.current = displayTextNodes;
             wordOffsetsRef.current = displayOffsets;
+            wordMetaRef.current = displayMeta;
             setWords(displayWords);
             setCurrentIndex(0);
             setStoppedAtImage(false);
@@ -649,7 +723,7 @@ const RSVPOverlay = ({
             // over as empty.
             const opening = imageStops.find((sp) => sp.wordIndex === 0);
             if (opening) {
-                pauseAtStop(opening);
+                pauseAtStop(opening, true);
                 console.log('RSVP paused at an illustration opening the next section');
                 return;
             }
@@ -709,13 +783,27 @@ const RSVPOverlay = ({
     // Get word display parts (before, highlight, after)
     const wordDisplay = useMemo(() => {
         const word = displayWord(words[currentIndex] || '');
-        if (!word) return { before: '', highlight: '', after: '' };
+        if (!word) return { before: '', highlight: '', after: '', group: null, fit: null };
+
+        // Several words shown together ("Mr. Dursley", a marked unit) have no
+        // single letter to fix the eye on, so the group is centred as it is.
+        // It wraps at its spaces on a narrow screen, so only its longest part
+        // has to fit.
+        if (wordMetaRef.current[currentIndex]?.unit || /\s/.test(word)) {
+            const longest = Math.max(...word.split(/\s+/).map((part) => part.length));
+            return { before: '', highlight: '', after: '', group: word, fit: fitFontSize(longest) };
+        }
 
         const orpIdx = getORPIndex(word);
+        const before = word.slice(0, orpIdx);
+        const after = word.slice(orpIdx + 1);
         return {
-            before: word.slice(0, orpIdx),
+            before,
             highlight: word[orpIdx] || '',
-            after: word.slice(orpIdx + 1),
+            after,
+            group: null,
+            // The focus letter sits dead centre, so the longer side sets the width.
+            fit: fitFontSize(2 * Math.max(before.length, after.length) + 1),
         };
     }, [words, currentIndex, getORPIndex]);
 
@@ -733,7 +821,7 @@ const RSVPOverlay = ({
         }
 
         const currentWord = wordsRef.current[currentIndex];
-        let delay = getWordDelay(currentWord);
+        let delay = getWordDelay(currentWord, wordMetaRef.current[currentIndex]);
         // Linger on the first word of a freshly-loaded chapter.
         if (chapterPauseRef.current) {
             delay += CHAPTER_PAUSE_MS;
@@ -919,6 +1007,18 @@ const RSVPOverlay = ({
         setCurrentIndex(target);
     }, [words.length, currentIndex, findCrossedStop, pauseAtStop]);
 
+    const toggleControls = useCallback(() => {
+        setShowSettings(false);
+        setControlsHidden((hidden) => {
+            try {
+                localStorage.setItem(CONTROLS_HIDDEN_KEY, hidden ? '0' : '1');
+            } catch {
+                // private mode: the choice just isn't remembered
+            }
+            return !hidden;
+        });
+    }, []);
+
     const restart = useCallback(() => {
         setCurrentIndex(0);
         setIsPlaying(false);
@@ -1040,7 +1140,7 @@ const RSVPOverlay = ({
             const queued = findStopAt(activeStop.wordIndex);
             if (queued) {
                 setShowImagePreview(false);
-                pauseAtStop(queued);
+                pauseAtStop(queued, autoResumeRef.current);
                 return;
             }
         }
@@ -1060,6 +1160,16 @@ const RSVPOverlay = ({
         // Resume playing
         setIsPlaying(true);
     }, [activeStop, findStopAt, pauseAtStop, loadNextSection]);
+
+    // A title holds itself: long enough to read at the current speed, then on.
+    // Only when playback ran into it; skipped onto, it waits like a card.
+    useEffect(() => {
+        if (!isOpen || !stoppedAtImage || activeStop?.kind !== 'title' || !autoResumeRef.current) return undefined;
+        const wordCount = (activeStop.lines || []).join(' ').split(/\s+/).filter(Boolean).length;
+        const hold = TITLE_HOLD_MS + wordCount * getBaseInterval() * titleMultiplier * (activeStop.wait || 1);
+        const timer = setTimeout(handleContinuePastImage, hold);
+        return () => clearTimeout(timer);
+    }, [isOpen, stoppedAtImage, activeStop, getBaseInterval, titleMultiplier, handleContinuePastImage]);
 
     // Reader renders this overlay unconditionally and it merely returns null
     // when closed, so closing unmounts nothing and no cleanup runs. Timers
@@ -1112,6 +1222,10 @@ const RSVPOverlay = ({
                 case 'R':
                     restart();
                     break;
+                case 'h':
+                case 'H':
+                    toggleControls();
+                    break;
                 case 'Escape':
                     handleClose();
                     break;
@@ -1122,7 +1236,16 @@ const RSVPOverlay = ({
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, togglePlay, stoppedAtImage, handleContinuePastImage, skipBack, skipForward, goToPrevPage, goToNextPage, increaseWpm, decreaseWpm, restart, handleClose]);
+    }, [isOpen, togglePlay, stoppedAtImage, handleContinuePastImage, skipBack, skipForward, goToPrevPage, goToNextPage, increaseWpm, decreaseWpm, restart, handleClose, toggleControls]);
+
+    // With the controls hidden there is no play button, so the reading area is
+    // the button: a tap pauses and resumes. Taps on a card's own button or on
+    // an illustration keep doing what they did.
+    const handleContentTap = (e) => {
+        if (!controlsHidden || stoppedAtImage) return;
+        if (e.target.closest?.('button, a, img, input')) return;
+        togglePlay();
+    };
 
     if (!isOpen) return null;
 
@@ -1130,7 +1253,7 @@ const RSVPOverlay = ({
         <AnimatePresence>
             <motion.div
                 key="rsvp-overlay"
-                className="rsvp-overlay"
+                className={`rsvp-overlay${controlsHidden ? ' rsvp-controls-hidden' : ''}`}
                 data-tone={tone}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -1140,9 +1263,18 @@ const RSVPOverlay = ({
                 <button className="rsvp-close" onClick={handleClose}>
                     <X size={24} />
                 </button>
+                {onToggleFullscreen && (
+                    <button
+                        className="rsvp-close rsvp-fullscreen"
+                        onClick={onToggleFullscreen}
+                        title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                    >
+                        {isFullscreen ? <Minimize size={22} /> : <Maximize size={22} />}
+                    </button>
+                )}
 
                 {/* Main content area */}
-                <div className="rsvp-content">
+                <div className="rsvp-content" onClick={handleContentTap}>
                     {extracting ? (
                         <div className="rsvp-loading">
                             <motion.div
@@ -1159,6 +1291,38 @@ const RSVPOverlay = ({
                                 Try Again
                             </button>
                         </div>
+                    ) : stoppedAtImage && activeStop?.kind === 'title' ? (
+                        // A chapter title or heading, whole, held for a moment.
+                        <motion.div
+                            className="rsvp-text-stop rsvp-title-stop"
+                            initial={{ opacity: 0, scale: 0.98 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                        >
+                            {activeStop.lines.map((line, i) => (
+                                <p key={i} className="rsvp-title-line">{line}</p>
+                            ))}
+                            <button className="btn rsvp-continue-btn" onClick={handleContinuePastImage} autoFocus>
+                                <FastForward size={16} />
+                                Continue reading
+                            </button>
+                        </motion.div>
+                    ) : stoppedAtImage && activeStop?.kind === 'card' ? (
+                        // A list, a table, a note: plain text that waits to be read.
+                        <motion.div
+                            className="rsvp-text-stop rsvp-card-stop"
+                            initial={{ opacity: 0, scale: 0.98 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                        >
+                            <div className="rsvp-card-text">
+                                {activeStop.lines.map((line, i) => (
+                                    <p key={i}>{line}</p>
+                                ))}
+                            </div>
+                            <button className="btn rsvp-continue-btn" onClick={handleContinuePastImage} autoFocus>
+                                <FastForward size={16} />
+                                Next
+                            </button>
+                        </motion.div>
                     ) : stoppedAtImage ? (
                         // Paused at an illustration: show it, full size within
                         // the overlay. Tap it for the larger preview.
@@ -1228,11 +1392,23 @@ const RSVPOverlay = ({
 
                             {/* Word display with centered ORP */}
                             <div className="rsvp-word-container">
-                                <div className="rsvp-word">
-                                    <span className="word-before">{wordDisplay.before}</span>
-                                    <span className="word-highlight">{wordDisplay.highlight}</span>
-                                    <span className="word-after">{wordDisplay.after}</span>
-                                </div>
+                                {wordDisplay.group ? (
+                                    <div
+                                        className="rsvp-word rsvp-word-group"
+                                        style={wordDisplay.fit ? { fontSize: wordDisplay.fit } : undefined}
+                                    >
+                                        {wordDisplay.group}
+                                    </div>
+                                ) : (
+                                    <div
+                                        className="rsvp-word"
+                                        style={wordDisplay.fit ? { fontSize: wordDisplay.fit } : undefined}
+                                    >
+                                        <span className="word-before">{wordDisplay.before}</span>
+                                        <span className="word-highlight">{wordDisplay.highlight}</span>
+                                        <span className="word-after">{wordDisplay.after}</span>
+                                    </div>
+                                )}
                             </div>
 
                             {/* Center focus indicator - BOTTOM */}
@@ -1249,7 +1425,17 @@ const RSVPOverlay = ({
                 </div>
 
                 {/* Controls */}
-                <div className="rsvp-controls">
+                {controlsHidden && (
+                    <button
+                        className="rsvp-show-controls"
+                        onClick={toggleControls}
+                        title="Show controls (H)"
+                        aria-label="Show controls"
+                    >
+                        <ChevronUp size={20} />
+                    </button>
+                )}
+                <div className="rsvp-controls" hidden={controlsHidden}>
                     {/* Settings Menu */}
                     <AnimatePresence>
                         {showSettings && (
@@ -1353,10 +1539,26 @@ const RSVPOverlay = ({
                                     <input
                                         type="range"
                                         min="1"
-                                        max="1.2"
+                                        max="1.5"
                                         step="0.01"
                                         value={longWordMultiplier}
                                         onChange={(e) => setLongWordMultiplier(parseFloat(e.target.value))}
+                                        className="rsvp-setting-slider"
+                                    />
+                                </div>
+
+                                <div className="rsvp-setting-item">
+                                    <div className="rsvp-setting-header">
+                                        <label>Titles <span className="rsvp-setting-chars">per word</span></label>
+                                        <span className="rsvp-setting-value">{titleMultiplier.toFixed(1)}×</span>
+                                    </div>
+                                    <input
+                                        type="range"
+                                        min="1"
+                                        max="6"
+                                        step="0.5"
+                                        value={titleMultiplier}
+                                        onChange={(e) => setTitleMultiplier(parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1411,14 +1613,27 @@ const RSVPOverlay = ({
                             <ChevronsRight size={20} />
                         </button>
 
-                        {/* WPM Control */}
-                        <div className="rsvp-wpm-control">
-                            <button className="rsvp-btn-small" onClick={decreaseWpm} title="Decrease WPM (↓)">
-                                <Minus size={16} />
-                            </button>
-                            <span className="rsvp-wpm-value">{wpm} WPM</span>
-                            <button className="rsvp-btn-small" onClick={increaseWpm} title="Increase WPM (↑)">
-                                <Plus size={16} />
+                        {/* Speed and the hide button: one group, so on a narrow
+                            screen they wrap to a second row together. */}
+                        <div className="rsvp-secondary-controls">
+                            {/* WPM Control */}
+                            <div className="rsvp-wpm-control">
+                                <button className="rsvp-btn-small" onClick={decreaseWpm} title="Decrease WPM (↓)">
+                                    <Minus size={16} />
+                                </button>
+                                <span className="rsvp-wpm-value">{wpm} WPM</span>
+                                <button className="rsvp-btn-small" onClick={increaseWpm} title="Increase WPM (↑)">
+                                    <Plus size={16} />
+                                </button>
+                            </div>
+
+                            <button
+                                className="rsvp-btn rsvp-btn-hide"
+                                onClick={toggleControls}
+                                title="Hide controls (H)"
+                                aria-label="Hide controls"
+                            >
+                                <ChevronDown size={20} />
                             </button>
                         </div>
                     </div>
@@ -1429,6 +1644,7 @@ const RSVPOverlay = ({
                         <span>←/→: Skip 10</span>
                         <span>Shift+←/→: Page</span>
                         <span>↑/↓: Speed</span>
+                        <span>H: Hide controls</span>
                         <span>Esc: Close</span>
                     </div>
                 </div>
