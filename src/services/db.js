@@ -244,6 +244,15 @@ export const getAllProgress = async () => {
 export const saveProgress = (bookId, fields = {}) =>
     queueProgressWrite(() => writeProgress(bookId, fields));
 
+// Told (with the book's id) when the reader moved in a book or flipped its
+// read flag on this device. Not told when sync copies state in from the
+// server: that is the server's news, not this device's. autoSync listens, to
+// send the change on.
+let progressListener = null;
+export const setProgressListener = (listener) => {
+    progressListener = listener;
+};
+
 const writeProgress = async (bookId, { cfi, percentage, isRead, updatedAt, readAt }) => {
     const db = await initDB();
     // Base on getProgress rather than a raw store read, so the pre-v4 fallback
@@ -273,6 +282,11 @@ const writeProgress = async (bookId, { cfi, percentage, isRead, updatedAt, readA
         readAt: readAt !== undefined ? readAt : flippedRead ? now : existing.readAt ?? null,
     };
     await db.put('progress', next);
+    // A time passed in means the state was copied from the server.
+    const readHere = (movedPosition && updatedAt === undefined) || (flippedRead && readAt === undefined);
+    if (readHere && progressListener) {
+        try { progressListener(bookId); } catch { /* sending it on is best-effort */ }
+    }
     return next;
 };
 

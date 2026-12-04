@@ -79,6 +79,11 @@ export function isServerConnected() {
     return lastStatus.available && lastStatus.authenticated;
 }
 
+/** The signed-in account ({ username, role }), or null. */
+export function currentUser() {
+    return isServerConnected() ? lastStatus.user || null : null;
+}
+
 export function isAdmin() {
     return isServerConnected() && lastStatus.user?.role === 'admin';
 }
@@ -242,10 +247,12 @@ export async function uploadCover(bookId, coverBlob) {
  * Sync reading progress with the server (batch).
  * When `force` is true the server overwrites unconditionally (explicit push).
  */
-export async function syncProgress(progressUpdates, force = false) {
+export async function syncProgress(progressUpdates, force = false, { keepalive = false } = {}) {
     const response = await syncFetch('/api/sync/progress', {
         method: 'POST',
         body: JSON.stringify({ progress: progressUpdates, force }),
+        // keepalive lets the request finish after the page is hidden or closed.
+        ...(keepalive ? { keepalive: true } : {}),
     });
     return response.json();
 }
@@ -490,6 +497,64 @@ export async function pullProgress(localBooks, updateProgressFn, updateBookFn) {
     } catch (err) {
         return { synced: false, reason: err.message, ...result };
     }
+}
+
+/**
+ * Which books' state an automatic exchange sends: the ones this device has
+ * from the server (a syncId) and knows something about. `only` narrows it to
+ * the books just read, so a page turn does not resend the whole library.
+ *
+ * @param {object[]} localBooks from getBooks()
+ * @param {Iterable<number> | null} [only] local book ids
+ * @returns {object[]} updates in the shape the server takes
+ */
+export function updatesToSend(localBooks, only = null) {
+    const wanted = only ? new Set(only) : null;
+    return localBooks
+        .filter((b) => b.syncId && (!wanted || wanted.has(b.id)))
+        .filter((b) => b.lastRead || b.isRead || b.readAt)
+        .map((b) => toUpdate(b, b.syncId));
+}
+
+/**
+ * AUTO: send what this device read and take what is newer on the server, in
+ * one request. Nothing is forced either way: per book, the most recent
+ * reading wins (the server applies the same rule to what it is sent).
+ *
+ * Only books already linked to the server take part; matching by title is
+ * left to Full Sync, where the reader sees what is being matched.
+ *
+ * `currentOf(localBook)` re-reads a book's state just before the server's is
+ * compared with it, because the reader may have turned a page while the
+ * request was in flight.
+ *
+ * @returns {Promise<{ sent: number, moved: Array<{ bookId: number, title: string,
+ *   from: { cfi: string | null, progress: number, at: string | null },
+ *   to: { cfi: string, progress: number, at: string } }>, changed: number }>}
+ */
+export async function exchangeProgress(localBooks, { only = null, keepalive = false, currentOf, updateProgressFn, updateBookFn }) {
+    const updates = updatesToSend(localBooks, only);
+    const reply = await syncProgress(updates, false, { keepalive });
+
+    const bySyncId = new Map(localBooks.filter((b) => b.syncId).map((b) => [String(b.syncId), b]));
+    const result = { sent: updates.length, moved: [], changed: 0 };
+    for (const row of reply.progress || []) {
+        const known = bySyncId.get(String(row.book_id));
+        if (!known) continue;
+        const local = currentOf ? await currentOf(known) : known;
+        const plan = planFromServer(local, fromProgressRow(row));
+        if (!(await applyPlan(local, plan, updateProgressFn, updateBookFn))) continue;
+        result.changed += 1;
+        if (plan.position && plan.position.cfi !== local.lastRead) {
+            result.moved.push({
+                bookId: local.id,
+                title: local.title,
+                from: { cfi: local.lastRead || null, progress: local.progress || 0, at: local.progressAt || null },
+                to: plan.position,
+            });
+        }
+    }
+    return result;
 }
 
 /**

@@ -1,6 +1,6 @@
 // Client side of "most recent reading wins": what Pull / Full Sync take from
 // the server for one book. The plane case is the reason this exists.
-import { fileRefresh, isNewer, planFromServer } from '../src/services/syncService.js';
+import { exchangeProgress, fileRefresh, isNewer, planFromServer, updatesToSend } from '../src/services/syncService.js';
 
 const results = [];
 const check = (n, pass, detail = '') => results.push({ n, pass, detail });
@@ -59,6 +59,87 @@ check('an older synced book of the same size takes the hash', fileRefresh({ sync
 // Imported here and only now matched by title: its own file stays.
 check('a book imported on this device keeps its file', fileRefresh({ fileSize: 1000 }, onServer) === 'adopt');
 check('a server without hashes changes nothing', fileRefresh({ syncId: 's1', fileHash: 'old', fileSize: 2000 }, { id: 's1', file_size: 2000 }) === null);
+
+// ---- Automatic exchange (services/autoSync) ----
+//
+// What it sends: only books this device has from the server, and only ones it
+// knows something about. A book never opened here must not be sent as "0%".
+const library = [
+    { id: 1, syncId: 's1', title: 'Read here', lastRead: 'cfi-a', progress: 0.3, progressAt: at(9) },
+    { id: 2, syncId: 's2', title: 'Never opened' },
+    { id: 3, title: 'Imported, not on the server', lastRead: 'cfi-x', progress: 0.5, progressAt: at(9) },
+    { id: 4, syncId: 's4', title: 'Marked read', isRead: true, readAt: at(8) },
+];
+const sent = updatesToSend(library);
+check('auto: sends linked books with something to say', sent.map((u) => u.book_id).join() === 's1,s4', JSON.stringify(sent));
+check('auto: a position goes with the time it was read', sent[0].location === 'cfi-a' && sent[0].updated_at === at(9));
+check('auto: after a page turn only that book is sent', updatesToSend(library, [4]).map((u) => u.book_id).join() === 's4');
+check('auto: a book not on the server is never sent', updatesToSend(library, [3]).length === 0);
+
+// The exchange itself, against a stand-in server.
+globalThis.document = { baseURI: 'http://reader.test/' };
+const withServer = async (rows, run) => {
+    const calls = [];
+    globalThis.fetch = async (url, options) => {
+        calls.push({ url, body: JSON.parse(options.body), keepalive: options.keepalive });
+        return { ok: true, json: async () => ({ success: true, progress: rows }) };
+    };
+    return { result: await run(), calls };
+};
+const applied = [];
+const fns = {
+    updateProgressFn: async (id, cfi, progress, when) => applied.push({ id, cfi, progress, when }),
+    updateBookFn: async (id, updates) => applied.push({ id, ...updates }),
+};
+
+{
+    // The PC read on to 60% at 14:00; this phone last read 30% at 09:00.
+    applied.length = 0;
+    const rows = [{ book_id: 's1', location: 'cfi-pc', progress: 0.6, updated_at: at(14), is_read: 0, read_updated_at: null }];
+    const { result, calls } = await withServer(rows, () => exchangeProgress(library, fns));
+    check('auto: nothing is forced onto the server', calls.length === 1 && calls[0].body.force === false && calls[0].url.endsWith('/api/sync/progress'));
+    check('auto: the newer position from the other device is taken', applied.length === 1 && applied[0].cfi === 'cfi-pc' && applied[0].when === at(14), JSON.stringify(applied));
+    check('auto: and reported, with where this device was', result.moved.length === 1 && result.moved[0].bookId === 1
+        && result.moved[0].from.cfi === 'cfi-a' && result.moved[0].to.cfi === 'cfi-pc', JSON.stringify(result.moved));
+}
+{
+    // The phone read offline at 15:00; the server still has the PC's 14:00.
+    applied.length = 0;
+    const offline = [{ ...library[0], lastRead: 'cfi-phone', progress: 0.7, progressAt: at(15) }];
+    const rows = [{ book_id: 's1', location: 'cfi-pc', progress: 0.6, updated_at: at(14), is_read: 0, read_updated_at: null }];
+    const { result } = await withServer(rows, () => exchangeProgress(offline, fns));
+    check('auto: reading done offline is kept over an older server position', applied.length === 0 && result.moved.length === 0 && result.sent === 1);
+}
+{
+    // A page turned while the request was in flight: the reply is compared
+    // with where the reader is now, not where they were when it left.
+    applied.length = 0;
+    const rows = [{ book_id: 's1', location: 'cfi-pc', progress: 0.6, updated_at: at(14), is_read: 0, read_updated_at: null }];
+    const currentOf = async (book) => ({ ...book, lastRead: 'cfi-just-now', progress: 0.31, progressAt: at(16) });
+    const { result } = await withServer(rows, () => exchangeProgress(library, { ...fns, currentOf }));
+    check('auto: a page turned during the request is not undone', applied.length === 0 && result.moved.length === 0, JSON.stringify(applied));
+}
+{
+    // Same place, newer time (the other device opened the book on that page).
+    applied.length = 0;
+    const rows = [{ book_id: 's1', location: 'cfi-a', progress: 0.3, updated_at: at(14), is_read: 0, read_updated_at: null }];
+    const { result } = await withServer(rows, () => exchangeProgress(library, fns));
+    check('auto: the same position with a newer time moves nothing on screen', result.moved.length === 0 && result.changed === 1);
+}
+{
+    // Marked read on the other device.
+    applied.length = 0;
+    const rows = [{ book_id: 's1', location: 'cfi-a', progress: 0.3, updated_at: at(9), is_read: 1, read_updated_at: at(13) }];
+    const { result } = await withServer(rows, () => exchangeProgress(library, fns));
+    check('auto: a read flag set elsewhere arrives too', applied.length === 1 && applied[0].isRead === true && result.moved.length === 0, JSON.stringify(applied));
+}
+{
+    applied.length = 0;
+    const rows = [{ book_id: 's9', location: 'cfi-z', progress: 0.9, updated_at: at(14), is_read: 0, read_updated_at: null }];
+    const { result, calls } = await withServer(rows, () => exchangeProgress(library, { ...fns, only: [1], keepalive: true }));
+    check('auto: a book this device does not have is ignored', applied.length === 0 && result.changed === 0);
+    check('auto: the request can outlive the page', calls[0].keepalive === true && calls[0].body.progress.length === 1);
+}
 
 for (const r of results) console.log(`${r.pass ? 'PASS' : 'FAIL'}  ${r.n}${r.pass ? '' : `  (${r.detail})`}`);
 const passed = results.filter((r) => r.pass).length;

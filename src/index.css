@@ -2869,6 +2869,85 @@ input[type="file"] {
   right: calc(1rem + 56px);
 }
 
+/* Reader: "Continued from your other device", with the way back */
+.sync-notice {
+  position: fixed;
+  /* Centred with margins, not a transform: the entrance animation owns that. */
+  left: 0.75rem;
+  right: 0.75rem;
+  width: fit-content;
+  margin: 0 auto;
+  bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.5rem 0.5rem 0.9rem;
+  background: #1c1c1c;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
+  color: var(--color-text);
+  font-size: 0.85rem;
+}
+
+.sync-notice-text {
+  min-width: 0;
+}
+
+.sync-notice-back {
+  flex-shrink: 0;
+  padding: 0.35rem 0.8rem;
+  background: var(--color-primary);
+  border: none;
+  border-radius: 999px;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sync-notice-close {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  background: none;
+  border: none;
+  border-radius: 50%;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.sync-notice-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--color-text);
+}
+
+/* Sync settings: the automatic-sync switch */
+.sync-auto-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.5rem;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.sync-auto-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--color-primary);
+}
+
+.sync-auto-status {
+  margin-top: -0.25rem;
+  opacity: 0.8;
+}
+
 /* Hiding the controls leaves only the word. A small handle brings them back,
    and a tap on the reading area pauses and resumes meanwhile. */
 .rsvp-controls[hidden] {

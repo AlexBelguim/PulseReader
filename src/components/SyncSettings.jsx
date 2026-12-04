@@ -25,7 +25,16 @@ import {
     triggerRescan,
 } from '../services/syncService';
 import { addBook, updateBookProgress, updateBook, deleteBook, replaceBookFile, resetAllProgress } from '../services/db';
+import { autoSyncStatus, isAutoSyncOn, setAutoSync, syncNow } from '../services/autoSync';
 import UserManagement from './UserManagement';
+
+/** "Positions synced 2 minutes ago", or why the last try did not get through. */
+const describeAutoSync = ({ lastSyncedAt, lastError }) => {
+    if (lastError) return `Not reached just now (${lastError}). Positions stay on this device and go out when the server is back.`;
+    if (!lastSyncedAt) return null;
+    const minutes = Math.round((Date.now() - lastSyncedAt) / 60000);
+    return `Positions synced ${minutes < 1 ? 'just now' : minutes === 1 ? 'a minute ago' : `${minutes} minutes ago`}.`;
+};
 
 const formatMB = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
@@ -67,6 +76,8 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
     const [passwordNotice, setPasswordNotice] = useState(null);
     const connected = serverStatus.authenticated;
     const user = serverStatus.user;
+    const [autoSync, setAutoSyncOn] = useState(isAutoSyncOn);
+    const autoStatus = describeAutoSync(autoSyncStatus());
 
     const pullIntoDevice = () => pullProgress(
         books,
@@ -100,6 +111,8 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
             }
             claimDevice(signedIn.username);
             onStatusChange(status);
+            // The device's positions are this account's from here on.
+            syncNow({ all: true });
         } catch (err) {
             setAuthError(err.message);
         }
@@ -415,14 +428,31 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
 
 
                     {connected && (<>
-                    {/* Progress: explicit Push / Pull (no automatic sync on open) */}
+                    {/* Progress: automatic, with Push / Pull to overrule it */}
                     <div className="sync-section">
                         <h3>Reading Progress</h3>
+                        <label className="sync-auto-toggle">
+                            <input
+                                type="checkbox"
+                                checked={autoSync}
+                                onChange={(e) => {
+                                    setAutoSync(e.target.checked);
+                                    setAutoSyncOn(e.target.checked);
+                                }}
+                            />
+                            <span>Keep reading positions in sync automatically</span>
+                        </label>
                         <p className="sync-hint">
-                            Nothing syncs automatically. Pull and Full Sync keep whichever was read
-                            most recently, per book, so reading done offline is never lost. Push makes
-                            the server match this device.
+                            {autoSync
+                                ? 'Where you are in each book is sent a few seconds after you read, and picked up when the app opens. '
+                                : 'Positions only move when you press a button below. '}
+                            Whichever device read a book most recently wins, so reading done offline is
+                            never lost. Push makes the server match this device; Pull takes the server&apos;s
+                            newer positions now.
                         </p>
+                        {autoSync && autoStatus && (
+                            <p className="sync-hint sync-auto-status">{autoStatus}</p>
+                        )}
 
                         <div className="sync-actions-row">
                             <button

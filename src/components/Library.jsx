@@ -32,6 +32,7 @@ import {
     renameSeries,
     updateServerBook,
 } from '../services/syncService';
+import { onPositionsSynced, syncNow } from '../services/autoSync';
 import SyncSettings from './SyncSettings';
 import AudioLibrary from './AudioLibrary';
 import { listAudiobooks } from '../services/audiobooks';
@@ -116,6 +117,16 @@ const Library = () => {
         };
         loadBooks();
     }, []);
+
+    // Positions that came in from another device: show them on the covers.
+    useEffect(() => onPositionsSynced(() => {
+        getBooks().then((stored) => setBooks(stored.reverse())).catch(() => {});
+    }), []);
+
+    // Signed in (now, or already when the app opened): exchange positions.
+    useEffect(() => {
+        if (serverStatus.authenticated) syncNow({ all: true });
+    }, [serverStatus.authenticated]);
 
     // Extract covers and metadata from epub without console error spam
     const extractFromEpubZip = async (arrayBuffer) => {

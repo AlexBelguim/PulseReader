@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 import { fontFaceCss, UI_FONTS } from './utils/fonts'
+import { startAutoSync } from './services/autoSync'
 // import { registerSW } from 'virtual:pwa-register'
 
 // The UI fonts come with the app (see utils/fonts). Defined from JS so the
@@ -19,6 +20,10 @@ if ('caches' in window) {
 }
 
 // registerSW({ immediate: true })
+
+// Reading positions go to the server as you read and come back when the app
+// opens (services/autoSync).
+startAutoSync()
 
 class ErrorBoundary extends Component {
   constructor(props) {

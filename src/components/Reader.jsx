@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import ePub, { EpubCFI } from 'epubjs';
@@ -11,6 +11,7 @@ import {
     Zap,
     Maximize,
     Minimize,
+    X,
 } from 'lucide-react';
 import {
     getBook,
@@ -20,6 +21,7 @@ import {
     getLocationsCache,
     saveLocationsCache,
 } from '../services/db';
+import { freshenBeforeOpening, onPositionsSynced } from '../services/autoSync';
 import { useReaderSettings, wantsSentenceLines, SENTENCE_LINES_CLASS } from '../hooks/useReaderSettings';
 import { loadFont, installFont } from '../utils/fonts';
 import ReaderSettings from './ReaderSettings';
@@ -142,6 +144,15 @@ const Reader = () => {
     const handleTapZoneRef = useRef(null); // Will be set when handleTapZone is created
     const wordSelectModeRef = useRef(false);
     const uiAutoHideTimerRef = useRef(null); // Auto-hide UI after initial display
+    // Another device read on in this book: { from, to }, shown as a notice
+    // with a way back. See followOtherDevice.
+    const [syncNotice, setSyncNotice] = useState(null);
+    // True once the book's first page is up. A newer position that arrives
+    // before that waits in pendingMoveRef instead of racing the first display.
+    const displayedRef = useRef(false);
+    const pendingMoveRef = useRef(null);
+    const followOtherDeviceRef = useRef(null);
+    const showRSVPRef = useRef(false);
 
     // Settings hook
     const {
@@ -405,6 +416,13 @@ const Reader = () => {
         const loadBook = async () => {
             try {
                 setLoading(true);
+                displayedRef.current = false;
+                pendingMoveRef.current = null;
+                setSyncNotice(null);
+                // Read on in this book somewhere else? Take that position
+                // before opening, when the server answers quickly enough.
+                const moved = await freshenBeforeOpening(parseInt(bookId)).catch(() => null);
+                if (moved?.from?.cfi) setSyncNotice(moved);
                 const bookData = await getBook(parseInt(bookId));
 
                 if (!bookData) {
@@ -644,6 +662,14 @@ const Reader = () => {
                     setTimeout(() => { if (!reanchored) flashCfi(startLocation); }, 1500);
                 } else {
                     await rendition.display();
+                }
+
+                // The server's answer came in while the book was opening.
+                displayedRef.current = true;
+                if (pendingMoveRef.current) {
+                    const move = pendingMoveRef.current;
+                    pendingMoveRef.current = null;
+                    followOtherDeviceRef.current?.(move);
                 }
 
                 // Locations power the % slider and the page counter. They are
@@ -1000,6 +1026,84 @@ const Reader = () => {
         updateBookProgress(parseInt(bookId), cfi, pct ?? undefined);
     }, [bookId]);
 
+    // Put the page on a position that did not come from turning pages here.
+    // The 'relocated' it causes is suppressed (it reports the page START and
+    // would be saved as a fresh reading of this device), so the UI is driven
+    // by hand, the way the RSVP close below does it.
+    const landQuietly = useCallback(async (cfi) => {
+        const rendition = renditionRef.current;
+        if (!rendition || !cfi) return false;
+        beginReflow();
+        try {
+            await landOnCfi(rendition, cfi);
+            lastLocationRef.current = cfi;
+            let pct;
+            try {
+                if (bookRef.current?.locations?.length()) pct = bookRef.current.locations.percentageFromCfi(cfi);
+            } catch { /* keep the shown percentage */ }
+            if (pct !== undefined && pct !== null) setProgress(pct);
+            const loc = rendition.currentLocation?.();
+            if (loc) {
+                setCurrentLocation(loc);
+                if (loc.start?.href) setCurrentChapter(loc.start.href);
+                updatePageCount(loc);
+            }
+            return true;
+        } catch {
+            return false;
+        } finally {
+            setTimeout(endReflow, 150);
+        }
+    }, [beginReflow, endReflow, landOnCfi, updatePageCount]);
+
+    // The book was read further (or re-read earlier) on another device since
+    // this one last saw it: go there. autoSync has already stored the
+    // position with the other device's time, so nothing is saved here.
+    const followOtherDevice = useCallback((move) => {
+        if (!displayedRef.current) {
+            pendingMoveRef.current = move;
+            return;
+        }
+        // Mid-RSVP the reader is reading here, now: its next save is the
+        // newest reading and settles it.
+        if (showRSVPRef.current || move.to.cfi === lastLocationRef.current) return;
+        landQuietly(move.to.cfi).then((landed) => {
+            if (landed && move.from?.cfi) setSyncNotice(move);
+        });
+    }, [landQuietly]);
+    followOtherDeviceRef.current = followOtherDevice;
+
+    useEffect(() => onPositionsSynced(({ moved }) => {
+        const move = moved.find((m) => m.bookId === parseInt(bookId));
+        if (move) followOtherDeviceRef.current?.(move);
+    }), [bookId]);
+
+    // "Go back" on the notice: return to where this device was. That is a
+    // choice made now, so it is saved as the newest reading and the other
+    // devices follow it.
+    const goBackFromSync = useCallback(() => {
+        const from = syncNotice?.from;
+        setSyncNotice(null);
+        if (!from?.cfi) return;
+        landQuietly(from.cfi).then((landed) => {
+            if (landed) saveProgress(parseInt(bookId), { cfi: from.cfi, percentage: from.progress });
+        });
+    }, [syncNotice, landQuietly, bookId]);
+
+    // Whole percents of where the reader was and is now. A few pages apart in
+    // a long book both round to the same number: then neither is shown.
+    const syncPercents = useMemo(() => {
+        const from = Math.round((syncNotice?.from?.progress || 0) * 100);
+        const to = Math.round((syncNotice?.to?.progress || 0) * 100);
+        return { from, to, differ: from !== to };
+    }, [syncNotice]);
+
+    useEffect(() => {
+        if (!syncNotice) return undefined;
+        const timer = setTimeout(() => setSyncNotice(null), 15000);
+        return () => clearTimeout(timer);
+    }, [syncNotice]);
+
     // Handle RSVP close - navigate to the last read position, persist the
     // exact word we stopped on, and highlight it.
     const handleRSVPCloseWithPosition = useCallback((wordInfo) => {
@@ -1224,6 +1328,7 @@ const Reader = () => {
     // Keep refs in sync with latest values for use inside epub iframe click handler
     handleTapZoneRef.current = handleTapZone;
     wordSelectModeRef.current = wordSelectMode;
+    showRSVPRef.current = showRSVP;
 
     // Prevent button clicks from bubbling to viewer
     const handleButtonClick = useCallback((e, action) => {
@@ -1334,6 +1439,35 @@ const Reader = () => {
                     >
                         <span>👆 Tap a word to start RSVP from there</span>
                         <button onClick={() => setWordSelectMode(false)}>Cancel</button>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* Read on elsewhere: say so, and offer the way back */}
+            <AnimatePresence>
+                {syncNotice && !showRSVP && (
+                    <motion.div
+                        className="sync-notice"
+                        role="status"
+                        initial={{ opacity: 0, y: 12 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 12 }}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <span className="sync-notice-text">
+                            Continued from your other device
+                            {syncPercents.differ && syncPercents.to ? ` (${syncPercents.to}%)` : ''}
+                        </span>
+                        <button className="sync-notice-back" onClick={(e) => handleButtonClick(e, goBackFromSync)}>
+                            Go back{syncPercents.differ && syncPercents.from ? ` to ${syncPercents.from}%` : ''}
+                        </button>
+                        <button
+                            className="sync-notice-close"
+                            aria-label="Dismiss"
+                            onClick={(e) => handleButtonClick(e, () => setSyncNotice(null))}
+                        >
+                            <X size={16} />
+                        </button>
                     </motion.div>
                 )}
             </AnimatePresence>

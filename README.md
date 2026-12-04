@@ -42,7 +42,10 @@ so reading keeps working offline.
 - Your books live on the server as plain files, one folder per series. Drop epubs in, and they show up.
 - Series view with covers, read/unread, rename series, edit authors and covers from the app.
 - Accounts for everyone in the house: one shared library, separate reading progress per person.
-- Reading position and read-state sync between devices: push and pull, or a full library sync.
+- Reading positions and read-state follow you between devices by themselves: the most recent reading wins per book,
+  reading done offline is sent when the device is back in reach, and a notice offers the way back when another device
+  moved the page. Push, Pull and a full library sync stay as manual overrides; automatic sync can be turned off in the
+  sync panel.
 - Installable PWA that works offline once a book is on the device.
 
 ## Reading markers
