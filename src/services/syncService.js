@@ -57,11 +57,18 @@ export async function getServerStatus() {
             return lastStatus;
         }
         const me = await fetch(serverUrl('/api/auth/me'), { credentials: 'same-origin' }).then((r) => r.json());
+        // The account was renamed (on Home): this device's progress, last synced under the old name, is still
+        // the same person's, so it stays theirs without asking.
+        const last = getLastUser();
+        if (me.user?.formerName && last && last.toLowerCase() === me.user.formerName.toLowerCase()) setLastUser(me.user.username);
         lastStatus = {
             available: true,
             authenticated: !!me.authenticated,
             user: me.user || null,
             version: health.version,
+            // signing in is Home's (the home's one login): a button there instead of a form
+            homeLogin: !!me.homeLogin,
+            signedInAs: me.signedInAs || null,
         };
     } catch {
         // Offline or the server is restarting. Nothing is cleared: the session
@@ -126,8 +133,19 @@ export function claimDevice(username) {
 }
 
 export async function logout() {
+    // signed in on Home: that is where a sign-out happens, for every app at once
+    if (lastStatus.homeLogin) {
+        window.location.assign(serverUrl('/_home/logout'));
+        return lastStatus;
+    }
     await syncFetch('/api/auth/logout', { method: 'POST' });
     return getServerStatus();
+}
+
+/** To Home's login, and back to this page. */
+export function signInOnHome() {
+    const here = window.location.pathname + window.location.search + window.location.hash;
+    window.location.assign(serverUrl('/_home/login?to=' + encodeURIComponent(here)));
 }
 
 export async function changePassword(currentPassword, newPassword) {

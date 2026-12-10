@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Server,
@@ -17,6 +17,8 @@ import {
 import {
     login,
     logout,
+    signInOnHome,
+    getLastUser,
     claimDevice,
     changePassword,
     performFullSync,
@@ -76,6 +78,7 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
     const [passwordNotice, setPasswordNotice] = useState(null);
     const connected = serverStatus.authenticated;
     const user = serverStatus.user;
+    const viaHome = !!serverStatus.homeLogin;
     const [autoSync, setAutoSyncOn] = useState(isAutoSyncOn);
     const autoStatus = describeAutoSync(autoSyncStatus());
 
@@ -118,6 +121,33 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
         }
         setSigningIn(false);
     };
+
+    // Signed in through Home there was no form here to settle whose this device's progress is: settle it now,
+    // once, the way a sign-in here did.
+    const settled = useRef(false);
+    useEffect(() => {
+        if (!viaHome || !connected || !user || settled.current) return;
+        settled.current = true;
+        const previousUser = getLastUser();
+        (async () => {
+            const switching = previousUser && previousUser.toLowerCase() !== user.username.toLowerCase();
+            if (switching && books.length > 0) {
+                const replace = window.confirm(
+                    `This device has ${previousUser}'s reading progress. Replace it with ${user.username}'s?\n\n` +
+                    `Choose Cancel to keep the progress on this device and add it to ${user.username}'s account.`
+                );
+                if (replace) {
+                    await resetAllProgress();
+                    await pullIntoDevice();
+                    onSyncComplete?.({ synced: true });
+                }
+            }
+            if (switching || !previousUser) {
+                claimDevice(user.username);
+                syncNow({ all: true });
+            }
+        })().catch((err) => setAuthError(err.message));
+    }, [viaHome, connected, user]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const handleLogout = async () => {
         setAuthError(null);
@@ -318,7 +348,9 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                     </button>
                                 </div>
 
-                                {changingPassword ? (
+                                {viaHome ? (
+                                    <p className="sync-hint">Your password and who may read here are set on Home.</p>
+                                ) : changingPassword ? (
                                     <form className="sync-password-form" onSubmit={handleChangePassword}>
                                         <input type="text" autoComplete="username" value={user?.username || ''} readOnly hidden />
                                         <div className="sync-field">
@@ -367,6 +399,18 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 )}
                             </>
                         ) : (
+                            viaHome ? (
+                                <div>
+                                    {serverStatus.signedInAs && (
+                                        <p className="sync-hint">{serverStatus.signedInAs} is signed in on Home, but hasn't been given PulseReader. An admin can add it on Home, under People.</p>
+                                    )}
+                                    <button className="btn btn-primary btn-full" onClick={serverStatus.signedInAs ? () => window.location.assign('/_home/logout') : signInOnHome}>
+                                        <LogIn size={16} />
+                                        {serverStatus.signedInAs ? 'Sign in as someone else' : 'Sign in'}
+                                    </button>
+                                    <p className="sync-hint">You sign in with your Home account, and stay signed in on this device until you sign out.</p>
+                                </div>
+                            ) : (
                             // A real <form> with name + autocomplete attributes, so
                             // password managers offer to save and fill it.
                             <form onSubmit={handleLogin} action="#" method="post">
@@ -416,6 +460,7 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 </button>
                                 <p className="sync-hint">You stay signed in on this device until you sign out.</p>
                             </form>
+                            )
                         )}
 
                         {authError && (
@@ -571,7 +616,7 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                     </div>
                     </>)}
 
-                    {connected && user?.role === 'admin' && <UserManagement currentUser={user} />}
+                    {connected && user?.role === 'admin' && !viaHome && <UserManagement currentUser={user} />}
 
                     {/* Info */}
                     <div className="sync-section sync-info">

@@ -5,6 +5,7 @@ import { booksRouter } from './routes/books.js';
 import { progressRouter } from './routes/progress.js';
 import { syncRouter } from './routes/sync.js';
 import { authMiddleware, authRouter, requireAdmin } from './middleware/auth.js';
+import { HOME_LOGIN, homeLogin } from './middleware/homeLogin.js';
 import { usersRouter } from './routes/users.js';
 import { bootstrapAdmin } from './users.js';
 import { scanBooksFolder } from './scanner.js';
@@ -42,7 +43,8 @@ const audioLibrary = createAudioLibrary(db, AUDIO_DIR, path.join(dataDir, 'db', 
 // from ADMIN_USERNAME / ADMIN_PASSWORD (or API_KEY, for setups from before
 // there were accounts); after that, accounts live in the database.
 try {
-    if (!bootstrapAdmin(db, process.env)) {
+    // (with Home's login the first account is made on the first visit of Home's admin)
+    if (!bootstrapAdmin(db, process.env) && !HOME_LOGIN) {
         console.error('No users yet. Set ADMIN_PASSWORD (and optionally ADMIN_USERNAME, default "admin")');
         console.error('to create the first admin account, then restart.');
         process.exit(1);
@@ -79,6 +81,14 @@ app.use((req, res, next) => {
     next();
 });
 
+// Home's login (middleware/homeLogin.js): who is signed in on Home, for /api below. The guard also refuses another
+// site's name and another site's POST, and answers its own pages under /_home/.
+const home = homeLogin(db);
+if (home) {
+    app.use(home.middleware);
+    app.use((req, res, next) => { req.userOf = home.userOf; next(); });
+}
+
 // Health check (unauthenticated; the web app uses it to find its server)
 app.get('/health', (req, res) => {
     res.json({ status: 'ok', app: 'pulsereader', version: VERSION });
@@ -87,7 +97,9 @@ app.get('/health', (req, res) => {
 // Routes
 app.use('/api/auth', authRouter(db, API_KEY));
 app.use('/api', authMiddleware(db, API_KEY));
-app.use('/api/users', requireAdmin, usersRouter(db));
+// with Home's login people are added, removed and made admin on Home: here the list is only to look at
+app.use('/api/users', requireAdmin, (req, res, next) => (HOME_LOGIN && req.method !== 'GET'
+    ? res.status(410).json({ error: 'People are added and removed on Home now, under People.' }) : next()), usersRouter(db));
 app.use('/api/books', booksRouter(db, BOOKS_DIR));
 app.use('/api/progress', progressRouter(db));
 app.use('/api/audiobooks', audiobooksRouter(db, audioLibrary));

@@ -4,6 +4,7 @@ import {
     createSession, resolveSession, deleteSession, verifyPassword,
     validatePassword, hashPassword, publicUser, SESSION_DAYS,
 } from '../users.js';
+import { HOME_LOGIN } from './homeLogin.js';
 
 const COOKIE = 'pulsereader_session';
 
@@ -41,7 +42,13 @@ function safeEqual(a, b) {
  * Sets req.user, and quietly renews the cookie for sessions in daily use.
  */
 function identify(db, apiKey, req, res) {
-    const session = resolveSession(db, readCookie(req, COOKIE));
+    // With Home's login, whoever Home says this browser is (homeLogin.js, which index.js set up as req.userOf);
+    // a session cookie of PulseReader's own from before counts for nothing then.
+    const session = HOME_LOGIN ? null : resolveSession(db, readCookie(req, COOKIE));
+    if (HOME_LOGIN) {
+        const user = req.userOf?.(req);
+        if (user) return user;
+    }
     if (session) {
         if (session.renewed) setSessionCookie(req, res, readCookie(req, COOKIE));
         return session.user;
@@ -80,12 +87,20 @@ export function authRouter(db, apiKey) {
     const MAX_FAILURES = 10;
     const LOCKOUT_MS = 5 * 60 * 1000;
 
+    // homeLogin: signing in (and out) is Home's, so the app shows a button to it instead of a form.
+    // signedInAs: someone signed in on Home who hasn't been given PulseReader.
     router.get('/me', (req, res) => {
         const user = identify(db, apiKey, req, res);
-        res.json({ authenticated: !!user, user: publicUser(user) });
+        res.json({
+            authenticated: !!user,
+            user: user && { ...publicUser(user), formerName: user.former_name || null },
+            homeLogin: HOME_LOGIN,
+            signedInAs: !user && req.home?.user ? req.home.user.name : null,
+        });
     });
 
     router.post('/login', (req, res) => {
+        if (HOME_LOGIN) return res.status(410).json({ error: 'Sign in on Home.' });
         // Bounded, so a flood of logins from many addresses can't grow it
         // without limit: drop entries that are neither counting nor locked.
         if (failures.size > 10000) {
@@ -127,6 +142,7 @@ export function authRouter(db, apiKey) {
     });
 
     router.put('/password', authMiddleware(db, apiKey), (req, res) => {
+        if (HOME_LOGIN) return res.status(410).json({ error: 'Your password is Home\'s now: change it there.' });
         const { currentPassword, newPassword } = req.body || {};
         if (!verifyPassword(currentPassword, req.user.password_hash)) {
             return res.status(400).json({ error: 'Current password is wrong' });

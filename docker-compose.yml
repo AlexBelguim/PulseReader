@@ -16,7 +16,13 @@ services:
     ports:
       - "${PORT:-3000}:3000"
     env_file: .env
+    # Home's login (sync-server/src/middleware/homeLogin.js): people sign in on Home, which runs on this machine's
+    # own network on port 4800. From inside this container that is the host. Without Home: HOME_LOGIN: "0".
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
+      HOME_LOGIN: "${HOME_LOGIN:-1}"
+      HOME_AUTH: "${HOME_AUTH:-http://host.docker.internal:4800}"
       BOOKS_DIR: /data/books
       AUDIO_DIR: /data/audio
       DATA_DIR: /data

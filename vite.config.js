@@ -52,6 +52,8 @@ export default defineConfig({
         // The fonts (public/fonts) are precached with the app, so the reader
         // has them offline from the first open.
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // Home's login (to it and back, signing out) and the API are the server's: never the cached app page
+        navigateFallbackDenylist: [/^\/_home\//, /^\/api\//],
       }
     })
   ],
