@@ -40,6 +40,10 @@ export function booksRouter(db, booksDir) {
             },
             filename: (req, file, cb) => {
                 const ext = path.extname(file.originalname).toLowerCase();
+                if (file.fieldname === 'cover') {
+                    cb(null, `.upload-${uuidv4()}${ext}`);
+                    return;
+                }
                 cb(null, safeSegment(path.basename(file.originalname, ext), 'book') + ext);
             },
         }),
@@ -240,9 +244,14 @@ export function booksRouter(db, booksDir) {
         { name: 'epub', maxCount: 1 },
         { name: 'cover', maxCount: 1 },
     ]), (req, res) => {
+        const coverFile = req.files?.cover?.[0];
+        const isTempCover = coverFile && path.basename(coverFile.path).startsWith('.upload-');
         try {
             const epubFile = req.files?.epub?.[0];
             if (!epubFile) {
+                if (isTempCover) {
+                    try { fs.unlinkSync(coverFile.path); } catch { /* ignore */ }
+                }
                 return res.status(400).json({ error: 'No epub file provided' });
             }
 
@@ -250,13 +259,20 @@ export function booksRouter(db, booksDir) {
             const author = req.body.author || 'Unknown Author';
             // Same name as the folder multer wrote into, so a rescan agrees with it.
             const series = safeSegment(req.body.series);
-            const id = uuidv4();
 
             const relativePath = path.relative(booksDir, epubFile.path);
             let coverPath = null;
 
-            if (req.files?.cover?.[0]) {
-                coverPath = path.relative(booksDir, req.files.cover[0].path);
+            if (coverFile) {
+                if (isTempCover) {
+                    const ext = path.extname(coverFile.path).toLowerCase();
+                    const epubBase = path.basename(epubFile.path, path.extname(epubFile.path));
+                    const finalCoverPath = path.join(path.dirname(epubFile.path), epubBase + ext);
+                    fs.renameSync(coverFile.path, finalCoverPath);
+                    coverPath = path.relative(booksDir, finalCoverPath);
+                } else {
+                    coverPath = path.relative(booksDir, coverFile.path);
+                }
             }
 
             // Hash at upload time so the row can be recognised again if the
@@ -272,6 +288,25 @@ export function booksRouter(db, booksDir) {
                 // scan fills it in.
             }
 
+            const existing = db.prepare('SELECT * FROM books WHERE filepath = ?').get(relativePath);
+            if (existing) {
+                db.prepare(`
+                    UPDATE books SET
+                        title = ?,
+                        author = ?,
+                        series = ?,
+                        filename = ?,
+                        cover_path = COALESCE(?, cover_path),
+                        file_size = ?,
+                        file_hash = ?,
+                        updated_at = datetime('now')
+                    WHERE id = ?
+                `).run(title, author, series, epubFile.filename, coverPath, epubFile.size, fileHash, existing.id);
+                const updated = db.prepare('SELECT * FROM books WHERE id = ?').get(existing.id);
+                return res.status(200).json(updated);
+            }
+
+            const id = uuidv4();
             db.prepare(`
                 INSERT INTO books (id, title, author, series, filename, filepath, cover_path, file_size, file_hash)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -280,6 +315,9 @@ export function booksRouter(db, booksDir) {
             const book = db.prepare('SELECT * FROM books WHERE id = ?').get(id);
             res.status(201).json(book);
         } catch (err) {
+            if (isTempCover) {
+                try { fs.unlinkSync(coverFile.path); } catch { /* ignore */ }
+            }
             res.status(500).json({ error: err.message });
         }
     });

@@ -237,8 +237,14 @@ export async function uploadBook(epubData, metadata) {
     if (metadata.title) formData.append('title', metadata.title);
     if (metadata.author) formData.append('author', metadata.author);
     if (metadata.series) formData.append('series', metadata.series);
-    formData.append('epub', new Blob([epubData], { type: 'application/epub+zip' }), metadata.filename || 'book.epub');
-    if (metadata.cover) formData.append('cover', metadata.cover, 'cover.jpg');
+    const rawName = (metadata.filename || `${metadata.title || 'book'}.epub`).trim();
+    const filename = /\.epub$/i.test(rawName) ? rawName : `${rawName}.epub`;
+    formData.append('epub', new Blob([epubData], { type: 'application/epub+zip' }), filename);
+    if (metadata.cover instanceof Blob && metadata.cover.size > 0) {
+        const mime = String(metadata.cover.type || '').toLowerCase();
+        const coverExt = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+        formData.append('cover', metadata.cover, `cover${coverExt}`);
+    }
 
     const response = await syncFetch('/api/books', {
         method: 'POST',
@@ -438,15 +444,17 @@ function matchLocalToServer(localBooks, serverBooks) {
  * Progress only: never uploads/downloads book files. The server takes the
  * local state as truth (force overwrite).
  */
-export async function pushProgress(localBooks, updateBookFn) {
+export async function pushProgress(localBooks, updateBookFn, options = {}) {
     if (!isServerConnected()) {
         return { synced: false, reason: 'Not signed in to the PulseReader server' };
     }
 
-    const result = { pushed: 0, errors: [] };
+    const { uploadNewBooks = false, onProgress = () => {} } = options;
+    const result = { pushed: 0, uploaded: 0, errors: [] };
     try {
         const serverStatus = await getSyncStatus();
         const pairs = matchLocalToServer(localBooks, serverStatus.books);
+        const matchedLocalIds = new Set(pairs.map((p) => p.localBook.id));
 
         const updates = [];
         for (const { localBook, serverBook } of pairs) {
@@ -469,6 +477,43 @@ export async function pushProgress(localBooks, updateBookFn) {
             if (!hasLocalState) continue;
 
             updates.push(toUpdate(localBook, serverBook.id));
+        }
+
+        if (uploadNewBooks) {
+            for (const localBook of localBooks) {
+                if (matchedLocalIds.has(localBook.id) || localBook.syncId) continue;
+                onProgress({ step: 'upload', message: `Uploading "${localBook.title}"…` });
+                try {
+                    const data = localBook.data || await getBookData(localBook.id);
+                    if (!data) throw new Error('the book file is missing on this device');
+                    const serverResult = await uploadBook(data, {
+                        title: localBook.title,
+                        author: localBook.author,
+                        series: localBook.series || 'Uncategorized',
+                        filename: `${localBook.title}.epub`,
+                        cover: localBook.cover,
+                    });
+                    if (serverResult?.id) {
+                        if (updateBookFn) {
+                            try {
+                                await updateBookFn(localBook.id, {
+                                    syncId: serverResult.id,
+                                    fileHash: serverResult.file_hash || null,
+                                    ...(serverResult.series ? { series: serverResult.series } : {}),
+                                });
+                            } catch { /* ignore */ }
+                        }
+                        result.uploaded++;
+                        const hasLocalState =
+                            (localBook.progress ?? 0) > 0 || localBook.isRead || !!localBook.lastRead;
+                        if (hasLocalState) {
+                            updates.push(toUpdate(localBook, serverResult.id));
+                        }
+                    }
+                } catch (err) {
+                    result.errors.push(`Failed to upload "${localBook.title}": ${err.message}`);
+                }
+            }
         }
 
         if (updates.length > 0) {
@@ -870,8 +915,13 @@ export async function performFullSync(localBooks, addBookFn, updateProgressFn, u
 
                     if (serverResult?.id) {
                         try {
-                            await updateBookFn(localBook.id, { syncId: serverResult.id });
+                            await updateBookFn(localBook.id, {
+                                syncId: serverResult.id,
+                                fileHash: serverResult.file_hash || null,
+                                ...(serverResult.series ? { series: serverResult.series } : {}),
+                            });
                         } catch { /* ignore */ }
+                        matchedPairs.push({ localBook, serverBook: serverResult });
                     }
 
                     results.uploaded++;

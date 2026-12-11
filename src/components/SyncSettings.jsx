@@ -26,7 +26,7 @@ import {
     pullProgress,
     triggerRescan,
 } from '../services/syncService';
-import { addBook, updateBookProgress, updateBook, deleteBook, replaceBookFile, resetAllProgress } from '../services/db';
+import { addBook, getBooks, updateBookProgress, updateBook, deleteBook, replaceBookFile, resetAllProgress } from '../services/db';
 import { autoSyncStatus, isAutoSyncOn, setAutoSync, syncNow } from '../services/autoSync';
 import UserManagement from './UserManagement';
 
@@ -188,10 +188,11 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                 const finishedBook = p.step === 'download' && p.size && p.loaded >= p.size;
                 if (p.step === 'download' && p.loaded && !finishedBook && now - lastShown < 150) return;
                 lastShown = now;
-                setSyncProgress(p);
+                setSyncProgress({ ...p, owner: 'full' });
             };
+            const latestBooks = await getBooks();
             const result = await performFullSync(
-                books,
+                latestBooks,
                 async (bookData) => {
                     const id = await addBook(bookData);
                     return id;
@@ -223,19 +224,35 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
     const handlePush = async () => {
         setSyncing(true);
         setSyncResult(null);
+        setSyncProgress(null);
         try {
-            const result = await pushProgress(books, async (id, updates) => {
-                await updateBook(id, updates);
-            });
+            const latestBooks = await getBooks();
+            const result = await pushProgress(
+                latestBooks,
+                async (id, updates) => {
+                    await updateBook(id, updates);
+                },
+                { uploadNewBooks: true, onProgress: (p) => setSyncProgress({ ...p, owner: 'push' }) }
+            );
             setSyncResult(
                 result.synced
-                    ? { synced: true, message: `Pushed progress for ${result.pushed} book(s)`, errors: result.errors }
+                    ? {
+                        synced: true,
+                        uploaded: result.uploaded,
+                        message: result.pushed > 0
+                            ? `Pushed progress for ${result.pushed} book(s)`
+                            : result.uploaded === 0
+                                ? 'Everything on this device is already on the server'
+                                : null,
+                        errors: result.errors,
+                    }
                     : result
             );
             if (result.synced && onSyncComplete) onSyncComplete(result);
         } catch (err) {
             setSyncResult({ synced: false, reason: err.message });
         }
+        setSyncProgress(null);
         setSyncing(false);
     };
 
@@ -492,8 +509,8 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 ? 'Where you are in each book is sent a few seconds after you read, and picked up when the app opens. '
                                 : 'Positions only move when you press a button below. '}
                             Whichever device read a book most recently wins, so reading done offline is
-                            never lost. Push makes the server match this device; Pull takes the server&apos;s
-                            newer positions now.
+                            never lost. Push makes the server match this device and uploads any new
+                            local books; Pull takes the server&apos;s newer positions now.
                         </p>
                         {autoSync && autoStatus && (
                             <p className="sync-hint sync-auto-status">{autoStatus}</p>
@@ -504,7 +521,7 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 className="btn btn-primary btn-full"
                                 onClick={handlePush}
                                 disabled={syncing}
-                                title="Make the server match this device's reading positions and read-state"
+                                title="Send reading positions, read-state, and any new local books to the server"
                             >
                                 <Upload size={16} />
                                 Push progress
@@ -520,6 +537,8 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 Pull progress
                             </button>
                         </div>
+
+                        {syncing && syncProgress?.owner === 'push' && <SyncProgress progress={syncProgress} />}
                     </div>
 
                     {/* Library: book files + metadata (explicit only) */}
@@ -541,7 +560,7 @@ const SyncSettings = ({ books, serverStatus, onStatusChange, onSyncComplete, onC
                                 {syncing ? 'Syncing...' : 'Full Sync (books + metadata)'}
                             </button>
 
-                            {syncing && syncProgress && <SyncProgress progress={syncProgress} />}
+                            {syncing && syncProgress && syncProgress.owner !== 'push' && <SyncProgress progress={syncProgress} />}
 
                             <button
                                 className="btn btn-secondary btn-full"

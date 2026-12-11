@@ -1,6 +1,6 @@
 // Client side of "most recent reading wins": what Pull / Full Sync take from
 // the server for one book. The plane case is the reason this exists.
-import { exchangeProgress, fileRefresh, isNewer, planFromServer, updatesToSend } from '../src/services/syncService.js';
+import { exchangeProgress, fileRefresh, getServerStatus, isNewer, planFromServer, pushProgress, updatesToSend } from '../src/services/syncService.js';
 
 const results = [];
 const check = (n, pass, detail = '') => results.push({ n, pass, detail });
@@ -139,6 +139,73 @@ const fns = {
     const { result, calls } = await withServer(rows, () => exchangeProgress(library, { ...fns, only: [1], keepalive: true }));
     check('auto: a book this device does not have is ignored', applied.length === 0 && result.changed === 0);
     check('auto: the request can outlive the page', calls[0].keepalive === true && calls[0].body.progress.length === 1);
+}
+
+// ---- Push with and without uploading new local books ----
+{
+    const requests = [];
+    globalThis.fetch = async (url, options = {}) => {
+        requests.push({ url, method: options.method || 'GET', body: options.body });
+        if (url.endsWith('/health')) {
+            return { ok: true, json: async () => ({ status: 'ok', app: 'pulsereader', version: '1.0.0' }) };
+        }
+        if (url.endsWith('/api/auth/me')) {
+            return { ok: true, json: async () => ({ authenticated: true, user: { username: 'reader', role: 'admin' } }) };
+        }
+        if (url.endsWith('/api/sync/status')) {
+            return { ok: true, json: async () => ({ books: [] }) };
+        }
+        if (url.endsWith('/api/books')) {
+            return { ok: true, json: async () => ({ id: 'srv-new-1', file_hash: 'hash-new-1', series: 'Fantasy' }) };
+        }
+        if (url.endsWith('/api/sync/progress')) {
+            return { ok: true, json: async () => ({ success: true, progress: [] }) };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+    await getServerStatus();
+
+    const newLocalBooks = [{
+        id: 10,
+        title: 'Way of Kings',
+        author: 'Brandon Sanderson',
+        series: 'Stormlight',
+        data: new Uint8Array([1, 2, 3, 4]).buffer,
+        cover: new Blob(['png-bytes'], { type: 'image/png' }),
+        lastRead: 'cfi-start',
+        progress: 0.15,
+        progressAt: at(12),
+    }];
+
+    requests.length = 0;
+    const bookUpdatesNoUpload = [];
+    const noUploadRes = await pushProgress(newLocalBooks, async (id, u) => bookUpdatesNoUpload.push({ id, ...u }));
+    check('push (default): does not upload new local books',
+        noUploadRes.synced === true && noUploadRes.uploaded === 0 && !requests.some((r) => r.url.endsWith('/api/books')));
+
+    requests.length = 0;
+    const bookUpdates = [];
+    const uploadRes = await pushProgress(
+        newLocalBooks,
+        async (id, u) => bookUpdates.push({ id, ...u }),
+        { uploadNewBooks: true }
+    );
+    const uploadCall = requests.find((r) => r.url.endsWith('/api/books') && r.method === 'POST');
+    const fd = uploadCall?.body;
+    const epubEntry = fd?.get('epub');
+    const coverEntry = fd?.get('cover');
+    const progressCall = requests.find((r) => r.url.endsWith('/api/sync/progress'));
+    const sentProgress = progressCall ? JSON.parse(progressCall.body) : null;
+
+    check('push (uploadNewBooks): uploads unsynced local book with FormData metadata',
+        uploadRes.synced === true && uploadRes.uploaded === 1 && uploadRes.pushed === 1
+        && fd?.get('series') === 'Stormlight' && fd?.get('title') === 'Way of Kings'
+        && epubEntry?.name?.endsWith('.epub') && coverEntry?.name === 'cover.png');
+    check('push (uploadNewBooks): persists returned syncId, fileHash, and series',
+        bookUpdates.length === 1 && bookUpdates[0].syncId === 'srv-new-1'
+        && bookUpdates[0].fileHash === 'hash-new-1' && bookUpdates[0].series === 'Fantasy');
+    check('push (uploadNewBooks): pushes progress for newly uploaded book',
+        sentProgress?.force === true && sentProgress?.progress?.[0]?.book_id === 'srv-new-1');
 }
 
 for (const r of results) console.log(`${r.pass ? 'PASS' : 'FAIL'}  ${r.n}${r.pass ? '' : `  (${r.detail})`}`);

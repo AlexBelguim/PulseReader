@@ -31,6 +31,7 @@ import {
     pushBookState,
     renameSeries,
     updateServerBook,
+    uploadBook,
 } from '../services/syncService';
 import { onPositionsSynced, syncNow } from '../services/autoSync';
 import SyncSettings from './SyncSettings';
@@ -316,17 +317,40 @@ const Library = () => {
                     console.warn('Could not extract cover:', err);
                 }
 
-                await addBook({
+                const series = targetSeries || selectedSeries || 'Uncategorized';
+                const localId = await addBook({
                     title,
                     author,
                     cover,
                     data: arrayBuffer,
-                    series: targetSeries || selectedSeries || 'Uncategorized',
+                    series,
                     progress: 0,
                     lastRead: null,
                 });
 
                 book.destroy();
+
+                if (isServerConnected()) {
+                    try {
+                        const uploaded = await uploadBook(arrayBuffer, {
+                            title,
+                            author,
+                            series,
+                            filename: file.name || `${title}.epub`,
+                            cover,
+                        });
+                        if (uploaded?.id) {
+                            await updateBook(localId, {
+                                syncId: uploaded.id,
+                                fileHash: uploaded.file_hash || null,
+                                ...(uploaded.series ? { series: uploaded.series } : {}),
+                            });
+                        }
+                    } catch (uploadErr) {
+                        console.error(`Failed to upload ${file.name}:`, uploadErr);
+                        showActionError(`Added "${title}" locally, but couldn't upload to server: ${uploadErr.message}`);
+                    }
+                }
             } catch (err) {
                 console.error(`Failed to import ${file.name}:`, err);
             }
