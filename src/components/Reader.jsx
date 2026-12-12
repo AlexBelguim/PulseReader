@@ -1573,6 +1573,8 @@ const Reader = () => {
                 onWpmChange={(newWpm) => updateSetting('rsvpSpeed', newWpm)}
                 tone={settings.rsvpTone}
                 onToneChange={(tone) => updateSetting('rsvpTone', tone)}
+                multipliers={settings.rsvpMultipliers}
+                onMultipliersChange={(multipliers) => updateSetting('rsvpMultipliers', multipliers)}
                 onStopAtImage={handleRSVPStopAtImage}
                 onProgress={handleRSVPProgress}
                 onCloseWithPosition={handleRSVPCloseWithPosition}

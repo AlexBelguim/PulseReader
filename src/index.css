@@ -787,6 +787,32 @@ input[type="file"] {
   z-index: 1000;
 }
 
+.rsvp-settings-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.rsvp-settings-title-row .rsvp-settings-title {
+  margin-bottom: 0;
+}
+
+.rsvp-settings-reset {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: var(--color-text-muted);
+  border-radius: 4px;
+  font-size: 0.7rem;
+  padding: 0.15rem 0.45rem;
+  cursor: pointer;
+}
+
+.rsvp-settings-reset:hover {
+  color: var(--color-text);
+  border-color: var(--color-primary);
+}
+
 .rsvp-settings-title {
   font-size: 0.8rem;
   font-weight: 600;

@@ -2,6 +2,46 @@ import { displayWord, isTitle } from './tokenize.js';
 
 export const TITLE_HOLD_MS = 1200;
 
+export const DEFAULT_RSVP_MULTIPLIERS = Object.freeze({
+    sentenceEndMultiplier: 2.5,
+    clauseMultiplier: 1.5,
+    dashMultiplier: 1.3,
+    nameMultiplier: 1.0,
+    longWordMultiplier: 1.05,
+    titleMultiplier: 2.5,
+});
+
+export const RSVP_MULTIPLIER_BOUNDS = Object.freeze({
+    sentenceEndMultiplier: [1, 5],
+    clauseMultiplier: [1, 4],
+    dashMultiplier: [1, 3],
+    nameMultiplier: [1, 3],
+    longWordMultiplier: [1, 1.5],
+    titleMultiplier: [1, 6],
+});
+
+/**
+ * Clamp and validate RSVP delay multipliers against allowed bounds, falling
+ * back to `base` for missing or non-numeric entries.
+ *
+ * @param {object} raw
+ * @param {object} [base=DEFAULT_RSVP_MULTIPLIERS]
+ * @returns {object}
+ */
+export function sanitizeRsvpMultipliers(raw, base = DEFAULT_RSVP_MULTIPLIERS) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const out = {};
+    for (const [key, [min, max]] of Object.entries(RSVP_MULTIPLIER_BOUNDS)) {
+        const val = Number(src[key]);
+        if (Number.isFinite(val)) {
+            out[key] = Math.round(Math.min(max, Math.max(min, val)) * 100) / 100;
+        } else {
+            out[key] = base[key] ?? DEFAULT_RSVP_MULTIPLIERS[key];
+        }
+    }
+    return out;
+}
+
 const TRAILING_CLOSERS_RE = /["”'’)\]}]+$/;
 const LEADING_OPENERS_RE = /^["""''([{\u2018\u201c]+/;
 const SENTENCE_END_CHARS = ['.', '!', '?', '…'];

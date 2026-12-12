@@ -1,7 +1,17 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { fontFaceCss, READER_FONTS } from '../utils/fonts';
+import { DEFAULT_RSVP_MULTIPLIERS, sanitizeRsvpMultipliers } from '../utils/rsvpTiming';
+import {
+    currentUser,
+    getLastUser,
+    getServerStatus,
+    getUserSettings,
+    isServerConnected,
+    saveUserSettings,
+} from '../services/syncService';
 
 const STORAGE_KEY = 'rsvp-reader-settings';
+const SAVE_DEBOUNCE_MS = 400;
 
 const defaultSettings = {
     // EPUB/Reading Settings
@@ -21,8 +31,51 @@ const defaultSettings = {
     // RSVP Settings
     rsvpSpeed: 300, // WPM 100-1000
     rsvpTone: 'bright', // 'bright' | 'soft' | 'dim' -- word + red letter brightness
+    rsvpMultipliers: { ...DEFAULT_RSVP_MULTIPLIERS },
     trainingMode: false,
 };
+
+function storageKeyForUser(username) {
+    return username ? `${STORAGE_KEY}:${username.toLowerCase()}` : STORAGE_KEY;
+}
+
+function readStoredSettings(username) {
+    try {
+        const userKey = storageKeyForUser(username);
+        let raw = localStorage.getItem(userKey);
+        if (!raw && username) {
+            raw = localStorage.getItem(STORAGE_KEY);
+        }
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            return {
+                ...defaultSettings,
+                ...parsed,
+                rsvpMultipliers: sanitizeRsvpMultipliers(parsed?.rsvpMultipliers),
+            };
+        }
+    } catch (e) {
+        console.warn('Failed to load settings from localStorage:', e);
+    }
+    return {
+        ...defaultSettings,
+        rsvpMultipliers: { ...DEFAULT_RSVP_MULTIPLIERS },
+    };
+}
+
+function writeStoredSettings(username, settings) {
+    try {
+        localStorage.setItem(storageKeyForUser(username), JSON.stringify(settings));
+    } catch (e) {
+        console.warn('Failed to save settings to localStorage:', e);
+    }
+}
+
+function hasCustomMultipliers(multipliers) {
+    return Object.keys(DEFAULT_RSVP_MULTIPLIERS).some(
+        (k) => multipliers?.[k] !== DEFAULT_RSVP_MULTIPLIERS[k]
+    );
+}
 
 const themes = {
     oled: {
@@ -87,34 +140,133 @@ export function wantsSentenceLines(settings, viewportWidth) {
 }
 
 export const useReaderSettings = () => {
-    const [settings, setSettings] = useState(() => {
-        try {
-            const stored = localStorage.getItem(STORAGE_KEY);
-            if (stored) {
-                return { ...defaultSettings, ...JSON.parse(stored) };
-            }
-        } catch (e) {
-            console.warn('Failed to load settings from localStorage:', e);
-        }
-        return defaultSettings;
-    });
+    const initialUsername = currentUser()?.username || getLastUser() || null;
+    const activeUserRef = useRef(initialUsername);
+    const [settings, setSettings] = useState(() => readStoredSettings(initialUsername));
+    const settingsRef = useRef(settings);
+    const localDirtyRef = useRef(false);
+    const pendingPayloadRef = useRef(null);
+    const saveTimerRef = useRef(null);
 
-    // Persist settings to localStorage whenever they change
     useEffect(() => {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-        } catch (e) {
-            console.warn('Failed to save settings to localStorage:', e);
-        }
+        settingsRef.current = settings;
+        writeStoredSettings(activeUserRef.current, settings);
     }, [settings]);
 
-    const updateSetting = useCallback((key, value) => {
-        setSettings((prev) => ({ ...prev, [key]: value }));
+    const flushServerSave = useCallback(({ keepalive = false } = {}) => {
+        if (saveTimerRef.current !== null) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+        }
+        const payload = pendingPayloadRef.current;
+        if (!payload) return;
+        pendingPayloadRef.current = null;
+        if (isServerConnected()) {
+            saveUserSettings(payload, { keepalive }).catch(() => {});
+        }
     }, []);
 
+    const queueServerSave = useCallback((nextSettings) => {
+        pendingPayloadRef.current = {
+            rsvpMultipliers: nextSettings.rsvpMultipliers,
+            rsvpSpeed: nextSettings.rsvpSpeed,
+            rsvpTone: nextSettings.rsvpTone,
+        };
+        if (saveTimerRef.current !== null) {
+            clearTimeout(saveTimerRef.current);
+        }
+        saveTimerRef.current = setTimeout(() => {
+            flushServerSave();
+        }, SAVE_DEBOUNCE_MS);
+    }, [flushServerSave]);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        async function syncFromServer() {
+            try {
+                let user = isServerConnected() ? currentUser() : null;
+                if (!user) {
+                    const status = await getServerStatus();
+                    user = status.authenticated ? status.user : null;
+                }
+                if (cancelled || !user?.username) return;
+
+                activeUserRef.current = user.username;
+                const localForUser = readStoredSettings(user.username);
+                const remote = await getUserSettings();
+                if (cancelled) return;
+
+                const serverSettings = remote?.settings && typeof remote.settings === 'object'
+                    ? remote.settings
+                    : {};
+
+                if (!localDirtyRef.current) {
+                    const merged = {
+                        ...localForUser,
+                        rsvpMultipliers: serverSettings.rsvpMultipliers
+                            ? sanitizeRsvpMultipliers(serverSettings.rsvpMultipliers, localForUser.rsvpMultipliers)
+                            : localForUser.rsvpMultipliers,
+                        ...(Number.isFinite(Number(serverSettings.rsvpSpeed))
+                            ? { rsvpSpeed: Math.round(Math.min(1000, Math.max(50, Number(serverSettings.rsvpSpeed)))) }
+                            : {}),
+                        ...(serverSettings.rsvpTone ? { rsvpTone: serverSettings.rsvpTone } : {}),
+                    };
+                    writeStoredSettings(user.username, merged);
+                    settingsRef.current = merged;
+                    setSettings(merged);
+
+                    if (!serverSettings.rsvpMultipliers && hasCustomMultipliers(localForUser.rsvpMultipliers)) {
+                        saveUserSettings({
+                            rsvpMultipliers: localForUser.rsvpMultipliers,
+                            rsvpSpeed: localForUser.rsvpSpeed,
+                            rsvpTone: localForUser.rsvpTone,
+                        }).catch(() => {});
+                    }
+                }
+            } catch {
+                // Offline or unauthenticated; per-user localStorage still holds settings.
+            }
+        }
+
+        syncFromServer();
+
+        const onPageHide = () => flushServerSave({ keepalive: true });
+        const onVisibility = () => {
+            if (document.visibilityState === 'hidden') flushServerSave({ keepalive: true });
+        };
+        window.addEventListener('pagehide', onPageHide);
+        document.addEventListener('visibilitychange', onVisibility);
+
+        return () => {
+            cancelled = true;
+            window.removeEventListener('pagehide', onPageHide);
+            document.removeEventListener('visibilitychange', onVisibility);
+            flushServerSave({ keepalive: true });
+        };
+    }, [flushServerSave]);
+
+    const updateSetting = useCallback((key, value) => {
+        const nextValue = key === 'rsvpMultipliers' ? sanitizeRsvpMultipliers(value) : value;
+        const next = { ...settingsRef.current, [key]: nextValue };
+        settingsRef.current = next;
+        setSettings(next);
+        if (key === 'rsvpMultipliers' || key === 'rsvpSpeed' || key === 'rsvpTone') {
+            localDirtyRef.current = true;
+            queueServerSave(next);
+        }
+    }, [queueServerSave]);
+
     const resetSettings = useCallback(() => {
-        setSettings(defaultSettings);
-    }, []);
+        const next = {
+            ...defaultSettings,
+            rsvpMultipliers: { ...DEFAULT_RSVP_MULTIPLIERS },
+        };
+        settingsRef.current = next;
+        localDirtyRef.current = true;
+        setSettings(next);
+        queueServerSave(next);
+    }, [queueServerSave]);
 
     // Get current theme colors
     const themeColors = themes[settings.colorTheme] || themes.night;

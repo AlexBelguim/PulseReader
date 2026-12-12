@@ -3,6 +3,7 @@ import cors from 'cors';
 import { initDB } from './db.js';
 import { booksRouter } from './routes/books.js';
 import { progressRouter } from './routes/progress.js';
+import { settingsRouter } from './routes/settings.js';
 import { syncRouter } from './routes/sync.js';
 import { authMiddleware, authRouter, requireAdmin } from './middleware/auth.js';
 import { HOME_LOGIN, homeLogin } from './middleware/homeLogin.js';
@@ -102,6 +103,7 @@ app.use('/api/users', requireAdmin, (req, res, next) => (HOME_LOGIN && req.metho
     ? res.status(410).json({ error: 'People are added and removed on Home now, under People.' }) : next()), usersRouter(db));
 app.use('/api/books', booksRouter(db, BOOKS_DIR));
 app.use('/api/progress', progressRouter(db));
+app.use('/api/settings', settingsRouter(db));
 app.use('/api/audiobooks', audiobooksRouter(db, audioLibrary));
 app.use('/api/sync', syncRouter(db, BOOKS_DIR, audioLibrary));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));

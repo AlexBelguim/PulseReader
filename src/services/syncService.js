@@ -965,3 +965,19 @@ export async function performFullSync(localBooks, addBookFn, updateProgressFn, u
         return { synced: false, reason: err.message, ...results };
     }
 }
+
+/** Fetch the signed-in user's saved settings from the server. */
+export async function getUserSettings() {
+    const response = await syncFetch('/api/settings');
+    return response.json();
+}
+
+/** Save per-user settings (RSVP multipliers, speed, tone) to the server. */
+export async function saveUserSettings(settings, { keepalive = false } = {}) {
+    const response = await syncFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ settings }),
+        keepalive,
+    });
+    return response.json();
+}

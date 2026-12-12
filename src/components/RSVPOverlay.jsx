@@ -2,7 +2,14 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion';
 import { EpubCFI } from 'epubjs';
 import { displayWord, tokenizeWithOffsets } from '../utils/tokenize';
-import { buildRemainingMs, computeTitleHoldMs, computeWordDelay, endsSentence } from '../utils/rsvpTiming';
+import {
+    buildRemainingMs,
+    computeTitleHoldMs,
+    computeWordDelay,
+    DEFAULT_RSVP_MULTIPLIERS,
+    endsSentence,
+    sanitizeRsvpMultipliers,
+} from '../utils/rsvpTiming';
 import {
     X,
     Play,
@@ -149,6 +156,8 @@ const RSVPOverlay = ({
     onWpmChange,
     tone = 'bright',
     onToneChange,
+    multipliers: initialMultipliers,
+    onMultipliersChange,
     onProgress,
     onCloseWithPosition,
     isFullscreen = false,
@@ -158,7 +167,8 @@ const RSVPOverlay = ({
     const [words, setWords] = useState([]);
     const [currentIndex, setCurrentIndex] = useState(0);
     const [isPlaying, setIsPlaying] = useState(false);
-    const [wpm, setWpm] = useState(initialWpm);
+    const [fallbackWpm, setFallbackWpm] = useState(initialWpm);
+    const wpm = onWpmChange ? initialWpm : fallbackWpm;
     const [extracting, setExtracting] = useState(false);
     const [error, setError] = useState(null);
     const [stoppedAtImage, setStoppedAtImage] = useState(false);
@@ -175,12 +185,36 @@ const RSVPOverlay = ({
     // Settings State
     const [showSettings, setShowSettings] = useState(false);
     const [controlsHidden, setControlsHidden] = useState(readControlsHidden);
-    const [sentenceEndMultiplier, setSentenceEndMultiplier] = useState(2.5);   // . ! ?
-    const [clauseMultiplier, setClauseMultiplier] = useState(1.5);             // , ; :
-    const [dashMultiplier, setDashMultiplier] = useState(1.3);                 // hyphenated words
-    const [nameMultiplier, setNameMultiplier] = useState(1.0);                 // capitalized words (names)
-    const [longWordMultiplier, setLongWordMultiplier] = useState(1.05);        // per char over 6
-    const [titleMultiplier, setTitleMultiplier] = useState(2.5);               // chapter titles, per word
+    const [fallbackMultipliers, setFallbackMultipliers] = useState(() => sanitizeRsvpMultipliers(initialMultipliers));
+    const activeMultipliers = useMemo(
+        () => (onMultipliersChange ? sanitizeRsvpMultipliers(initialMultipliers) : fallbackMultipliers),
+        [onMultipliersChange, initialMultipliers, fallbackMultipliers]
+    );
+    const {
+        sentenceEndMultiplier,
+        clauseMultiplier,
+        dashMultiplier,
+        nameMultiplier,
+        longWordMultiplier,
+        titleMultiplier,
+    } = activeMultipliers;
+
+    const updateMultiplier = useCallback((key, value) => {
+        const next = sanitizeRsvpMultipliers({ ...activeMultipliers, [key]: value });
+        if (onMultipliersChange) onMultipliersChange(next);
+        else setFallbackMultipliers(next);
+    }, [activeMultipliers, onMultipliersChange]);
+
+    const hasCustomMultipliers = useMemo(
+        () => Object.keys(DEFAULT_RSVP_MULTIPLIERS).some((k) => activeMultipliers[k] !== DEFAULT_RSVP_MULTIPLIERS[k]),
+        [activeMultipliers]
+    );
+
+    const resetMultipliers = useCallback(() => {
+        const next = { ...DEFAULT_RSVP_MULTIPLIERS };
+        if (onMultipliersChange) onMultipliersChange(next);
+        else setFallbackMultipliers(next);
+    }, [onMultipliersChange]);
 
     // Refs
     const timerRef = useRef(null);
@@ -1074,14 +1108,14 @@ const RSVPOverlay = ({
     // render, and setting Reader's state from inside one is a React error.
     const increaseWpm = useCallback(() => {
         const newWpm = Math.min(1000, wpm + 25);
-        setWpm(newWpm);
-        onWpmChange?.(newWpm);
+        if (onWpmChange) onWpmChange(newWpm);
+        else setFallbackWpm(newWpm);
     }, [wpm, onWpmChange]);
 
     const decreaseWpm = useCallback(() => {
         const newWpm = Math.max(50, wpm - 25);
-        setWpm(newWpm);
-        onWpmChange?.(newWpm);
+        if (onWpmChange) onWpmChange(newWpm);
+        else setFallbackWpm(newWpm);
     }, [wpm, onWpmChange]);
 
     // Handle showing the image in a preview modal
@@ -1435,7 +1469,19 @@ const RSVPOverlay = ({
                                     ))}
                                 </div>
 
-                                <div className="rsvp-settings-title">Delay Multipliers</div>
+                                <div className="rsvp-settings-title-row">
+                                    <div className="rsvp-settings-title">Delay Multipliers</div>
+                                    {hasCustomMultipliers && (
+                                        <button
+                                            type="button"
+                                            className="rsvp-settings-reset"
+                                            onClick={resetMultipliers}
+                                            title="Reset delay multipliers to defaults"
+                                        >
+                                            Reset
+                                        </button>
+                                    )}
+                                </div>
 
                                 <div className="rsvp-setting-item">
                                     <div className="rsvp-setting-header">
@@ -1448,7 +1494,7 @@ const RSVPOverlay = ({
                                         max="5"
                                         step="0.1"
                                         value={sentenceEndMultiplier}
-                                        onChange={(e) => setSentenceEndMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('sentenceEndMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1464,7 +1510,7 @@ const RSVPOverlay = ({
                                         max="4"
                                         step="0.1"
                                         value={clauseMultiplier}
-                                        onChange={(e) => setClauseMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('clauseMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1480,7 +1526,7 @@ const RSVPOverlay = ({
                                         max="3"
                                         step="0.1"
                                         value={dashMultiplier}
-                                        onChange={(e) => setDashMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('dashMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1496,7 +1542,7 @@ const RSVPOverlay = ({
                                         max="3"
                                         step="0.1"
                                         value={nameMultiplier}
-                                        onChange={(e) => setNameMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('nameMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1512,7 +1558,7 @@ const RSVPOverlay = ({
                                         max="1.5"
                                         step="0.01"
                                         value={longWordMultiplier}
-                                        onChange={(e) => setLongWordMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('longWordMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>
@@ -1528,7 +1574,7 @@ const RSVPOverlay = ({
                                         max="6"
                                         step="0.5"
                                         value={titleMultiplier}
-                                        onChange={(e) => setTitleMultiplier(parseFloat(e.target.value))}
+                                        onChange={(e) => updateMultiplier('titleMultiplier', parseFloat(e.target.value))}
                                         className="rsvp-setting-slider"
                                     />
                                 </div>

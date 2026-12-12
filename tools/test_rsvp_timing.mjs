@@ -4,8 +4,10 @@ import {
     buildRemainingMs,
     computeTitleHoldMs,
     computeWordDelay,
+    DEFAULT_RSVP_MULTIPLIERS,
     endsClause,
     endsSentence,
+    sanitizeRsvpMultipliers,
 } from '../src/utils/rsvpTiming.js';
 
 const baselineTiming = {
@@ -96,4 +98,26 @@ test('buildRemainingMs responds to all delay multipliers and title holds', () =>
     }
 
     assert.equal(computeTitleHoldMs({ lines: ['Chapter One'], wait: 1 }, 300, 2.5), 1200 + 2 * 200 * 2.5);
+});
+
+test('sanitizeRsvpMultipliers validates, clamps bounds, and falls back to base/defaults', () => {
+    assert.deepEqual(sanitizeRsvpMultipliers(null), DEFAULT_RSVP_MULTIPLIERS);
+
+    const sanitized = sanitizeRsvpMultipliers({
+        sentenceEndMultiplier: 9.9,   // max 5
+        clauseMultiplier: 0.2,        // min 1
+        dashMultiplier: 1.8,
+        nameMultiplier: 'not-a-num',  // fallback
+        longWordMultiplier: 1.12,
+        titleMultiplier: 10,          // max 6
+    });
+
+    assert.deepEqual(sanitized, {
+        sentenceEndMultiplier: 5,
+        clauseMultiplier: 1,
+        dashMultiplier: 1.8,
+        nameMultiplier: DEFAULT_RSVP_MULTIPLIERS.nameMultiplier,
+        longWordMultiplier: 1.12,
+        titleMultiplier: 6,
+    });
 });
