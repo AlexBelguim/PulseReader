@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { EpubCFI } from 'epubjs';
-import { displayWord, isTitle, tokenizeWithOffsets } from '../utils/tokenize';
+import { displayWord, tokenizeWithOffsets } from '../utils/tokenize';
+import { buildRemainingMs, computeTitleHoldMs, computeWordDelay, endsSentence } from '../utils/rsvpTiming';
 import {
     X,
     Play,
@@ -42,10 +43,6 @@ function readControlsHidden() {
 // Extra delay (ms) applied to the first word of a new chapter so crossing a
 // section boundary feels like a brief breath rather than an abrupt jump.
 const CHAPTER_PAUSE_MS = 1200;
-
-// A title stays up this long plus a per-word share, so a one-word title is
-// not gone before the eye has found it.
-const TITLE_HOLD_MS = 1200;
 
 // Smaller than this (CSS px, either side) is decoration, not an illustration:
 // gaiji (characters set as inline images in Japanese light novels), scene-break
@@ -187,6 +184,7 @@ const RSVPOverlay = ({
 
     // Refs
     const timerRef = useRef(null);
+    const rafRef = useRef(null);
     const isPlayingRef = useRef(false);
     isPlayingRef.current = isPlaying;
     // Whether reading carries on by itself after the stop it is paused on:
@@ -217,58 +215,30 @@ const RSVPOverlay = ({
     const startCfiRef = useRef(startCfi);
     startCfiRef.current = startCfi;
 
-    // Calculate base interval from WPM
-    const getBaseInterval = useCallback(() => {
-        return Math.round(60000 / wpm);
-    }, [wpm]);
+    const timing = useMemo(() => ({
+        wpm,
+        sentenceEndMultiplier,
+        clauseMultiplier,
+        dashMultiplier,
+        nameMultiplier,
+        longWordMultiplier,
+        titleMultiplier,
+    }), [wpm, sentenceEndMultiplier, clauseMultiplier, dashMultiplier, nameMultiplier, longWordMultiplier, titleMultiplier]);
+    const timingRef = useRef(timing);
+    useEffect(() => {
+        timingRef.current = timing;
+    }, [timing]);
 
-    // Track whether previous word ended a sentence (for name detection)
-    const prevWordEndedSentenceRef = useRef(true); // true at start = first word of text
-
-    // Calculate delay for specific word (punctuation, dashes, names, and length handling)
-    const getWordDelay = useCallback((word, meta) => {
-        const base = getBaseInterval();
-        if (!word) return base;
-        const unit = Boolean(meta?.unit);
-
-        let multiplier = 1;
-        const lastChar = word.slice(-1);
-        // "Mr." on its own (as in "Mr. and Mrs. Dursley") ends no sentence.
-        const isSentenceEnd = ['.', '!', '?'].includes(lastChar) && !isTitle(word);
-
-        // Sentence-ending punctuation multiplier (. ! ?)
-        if (sentenceEndMultiplier > 1 && isSentenceEnd) {
-            multiplier *= sentenceEndMultiplier;
+    const cancelPlaybackSchedule = useCallback(() => {
+        if (rafRef.current !== null) {
+            cancelAnimationFrame(rafRef.current);
+            rafRef.current = null;
         }
-        // Clause punctuation multiplier (, ; : and a dash breaking off the sentence)
-        else if (clauseMultiplier > 1 && [',', ';', ':', '—', '–', '-'].includes(lastChar)) {
-            multiplier *= clauseMultiplier;
+        if (timerRef.current !== null) {
+            clearTimeout(timerRef.current);
+            timerRef.current = null;
         }
-
-        // Dash/hyphen multiplier for compound words (e.g., "well-known")
-        if (!unit && dashMultiplier > 1 && (word.includes('-') || word.includes('—') || word.includes('–'))) {
-            multiplier *= dashMultiplier;
-        }
-
-        // Name/proper noun multiplier (capitalized words not at start of sentence)
-        if (nameMultiplier > 1 && !prevWordEndedSentenceRef.current) {
-            const cleanWord = word.replace(/^["""''([[{]/, ''); // strip leading quotes/brackets
-            if (cleanWord.length > 0 && cleanWord[0] === cleanWord[0].toUpperCase() && cleanWord[0] !== cleanWord[0].toLowerCase()) {
-                multiplier *= nameMultiplier;
-            }
-        }
-
-        // Update sentence tracking for next word
-        prevWordEndedSentenceRef.current = isSentenceEnd;
-
-        // Length multiplier: per-char increase for every character over 6
-        const shownLength = displayWord(word).length;
-        if (!unit && longWordMultiplier > 1 && shownLength > 6) {
-            multiplier *= (1 + (shownLength - 6) * (longWordMultiplier - 1));
-        }
-
-        return Math.round(base * multiplier * (meta?.wait || 1));
-    }, [getBaseInterval, sentenceEndMultiplier, clauseMultiplier, dashMultiplier, nameMultiplier, longWordMultiplier]);
+    }, []);
 
     // Determine the visible range of the current page using rendition.currentLocation()
     const getVisibleRange = useCallback(() => {
@@ -705,6 +675,15 @@ const RSVPOverlay = ({
                 return;
             }
 
+            const opening = imageStops.find((sp) => sp.wordIndex === 0);
+            if (!opening) {
+                // Take a brief breath at the chapter boundary before activating the first word's timer.
+                chapterPauseRef.current = true;
+                setChapterBreak(true);
+                clearTimeout(chapterBreakTimerRef.current);
+                chapterBreakTimerRef.current = setTimeout(() => setChapterBreak(false), CHAPTER_PAUSE_MS);
+            }
+
             wordsRef.current = displayWords;
             wordElementsRef.current = displayElements;
             textNodesRef.current = displayTextNodes;
@@ -721,18 +700,11 @@ const RSVPOverlay = ({
             // used to be skipped outright: the old filter dropped any image
             // before a section's 20th word, and a wordless section was passed
             // over as empty.
-            const opening = imageStops.find((sp) => sp.wordIndex === 0);
             if (opening) {
                 pauseAtStop(opening, true);
                 console.log('RSVP paused at an illustration opening the next section');
                 return;
             }
-
-            // Take a brief breath at the chapter boundary.
-            chapterPauseRef.current = true;
-            setChapterBreak(true);
-            clearTimeout(chapterBreakTimerRef.current);
-            chapterBreakTimerRef.current = setTimeout(() => setChapterBreak(false), CHAPTER_PAUSE_MS);
 
             console.log('RSVP advanced to next chapter:', displayWords.length, 'words');
         } catch (err) {
@@ -759,17 +731,13 @@ const RSVPOverlay = ({
 
             return () => {
                 rendition.off('relocated', handleRelocated);
-                if (timerRef.current) {
-                    clearTimeout(timerRef.current);
-                }
+                cancelPlaybackSchedule();
             };
         }
         return () => {
-            if (timerRef.current) {
-                clearTimeout(timerRef.current);
-            }
+            cancelPlaybackSchedule();
         };
-    }, [isOpen, rendition, extractText]);
+    }, [isOpen, rendition, extractText, cancelPlaybackSchedule]);
 
     // Calculate ORP (Optimal Recognition Point) index
     const getORPIndex = useCallback((word) => {
@@ -807,67 +775,66 @@ const RSVPOverlay = ({
         };
     }, [words, currentIndex, getORPIndex]);
 
-    // Estimated time remaining
-    const estimatedTimeLeft = useMemo(() => {
-        const remaining = Math.max(0, words.length - currentIndex - 1);
-        const seconds = Math.round((remaining / wpm) * 60);
-        return seconds;
-    }, [words.length, currentIndex, wpm]);
+    // Estimated time remaining (accounts for WPM and all delay multipliers)
+    const remainingMsTable = useMemo(
+        () => buildRemainingMs(words, wordMetaRef.current, imageStopPointsRef.current, timing),
+        [words, timing]
+    );
+    const estimatedTimeLeft = Math.round((remainingMsTable[currentIndex] || 0) / 1000);
 
-    // Schedule next word with variable delay
-    const scheduleNextWord = useCallback(() => {
-        if (timerRef.current) {
-            clearTimeout(timerRef.current);
+    // Play/pause loop: anchor each word's display duration to the animation frame it is
+    // painted on and enforce full elapsed time so main-thread stalls never cause catch-up bursts.
+    useEffect(() => {
+        cancelPlaybackSchedule();
+        if (!isOpen || !isPlaying || extracting || advancing || stoppedAtImage || words.length === 0) {
+            return undefined;
         }
 
-        const currentWord = wordsRef.current[currentIndex];
-        let delay = getWordDelay(currentWord, wordMetaRef.current[currentIndex]);
+        let cancelled = false;
+        const idx = currentIndex;
+        const currentWord = wordsRef.current[idx];
+        const prevEndedSentence = idx <= 0 ? true : endsSentence(wordsRef.current[idx - 1]);
+        let delay = computeWordDelay(currentWord, wordMetaRef.current[idx], prevEndedSentence, timingRef.current);
+
         // Linger on the first word of a freshly-loaded chapter.
         if (chapterPauseRef.current) {
             delay += CHAPTER_PAUSE_MS;
             chapterPauseRef.current = false;
         }
 
-        timerRef.current = setTimeout(() => {
-            // Decided out here, not inside a setCurrentIndex updater. Updaters
-            // must be pure -- pausing and setting the image from inside one made
-            // React fire those effects twice under StrictMode. currentIndex is a
-            // dependency of this callback, so reading it directly is current.
-            const prev = currentIndex;
-            const next = prev + 1;
+        rafRef.current = requestAnimationFrame((paintTs) => {
+            rafRef.current = null;
+            if (cancelled) return;
 
-            const stop = findCrossedStop(prev, next);
-            if (stop) {
-                pauseAtStop(stop);
-                return;
-            }
+            const tick = () => {
+                timerRef.current = null;
+                if (cancelled) return;
+                const remaining = delay - (performance.now() - paintTs);
+                if (remaining > 4) {
+                    timerRef.current = setTimeout(tick, Math.ceil(remaining));
+                    return;
+                }
+                const next = idx + 1;
+                const stop = findCrossedStop(idx, next);
+                if (stop) {
+                    pauseAtStop(stop);
+                    return;
+                }
+                if (next >= wordsRef.current.length) {
+                    loadNextSection();
+                    return;
+                }
+                setCurrentIndex(next);
+            };
 
-            // Reached end of current chapter — stream into the next section
-            if (next >= wordsRef.current.length) {
-                loadNextSection();
-                return;
-            }
-
-            setCurrentIndex(next);
-        }, delay);
-    }, [currentIndex, getWordDelay, loadNextSection, findCrossedStop, pauseAtStop]);
-
-    // Play/pause loop
-    useEffect(() => {
-        if (isPlaying && words.length > 0) {
-            scheduleNextWord();
-        } else {
-            if (timerRef.current) {
-                clearTimeout(timerRef.current);
-            }
-        }
+            timerRef.current = setTimeout(tick, delay);
+        });
 
         return () => {
-            if (timerRef.current) {
-                clearTimeout(timerRef.current);
-            }
+            cancelled = true;
+            cancelPlaybackSchedule();
         };
-    }, [isPlaying, currentIndex, scheduleNextWord, words.length]);
+    }, [isOpen, isPlaying, currentIndex, words.length, extracting, advancing, stoppedAtImage, findCrossedStop, pauseAtStop, loadNextSection, cancelPlaybackSchedule]);
 
     // Toggle play/pause
     const togglePlay = useCallback(() => {
@@ -940,7 +907,13 @@ const RSVPOverlay = ({
     }, [buildWordCfi]);
 
     useEffect(() => {
-        if (isOpen && isPlaying && currentIndex > 0 && currentIndex % PROGRESS_EVERY === 0) reportProgress();
+        if (!isOpen || !isPlaying || currentIndex <= 0 || currentIndex % PROGRESS_EVERY !== 0) return undefined;
+        if (typeof window.requestIdleCallback === 'function') {
+            const id = window.requestIdleCallback(() => reportProgress(), { timeout: 1000 });
+            return () => window.cancelIdleCallback(id);
+        }
+        const id = setTimeout(() => reportProgress(), 0);
+        return () => clearTimeout(id);
     }, [isOpen, isPlaying, currentIndex, reportProgress]);
 
     useEffect(() => {
@@ -964,9 +937,7 @@ const RSVPOverlay = ({
     // Close handler
     const handleClose = useCallback(() => {
         setIsPlaying(false);
-        if (timerRef.current) {
-            clearTimeout(timerRef.current);
-        }
+        cancelPlaybackSchedule();
 
         // CFI of the current word, falling back to the tracked page CFI
         const currentCfi = buildWordCfi(currentIndex) || currentCfiRef.current;
@@ -985,7 +956,7 @@ const RSVPOverlay = ({
         }
 
         onClose();
-    }, [onClose, onCloseWithPosition, currentIndex, words, buildWordCfi]);
+    }, [onClose, onCloseWithPosition, currentIndex, words, buildWordCfi, cancelPlaybackSchedule]);
 
     // Navigation controls
     const skipBack = useCallback(() => {
@@ -1165,11 +1136,10 @@ const RSVPOverlay = ({
     // Only when playback ran into it; skipped onto, it waits like a card.
     useEffect(() => {
         if (!isOpen || !stoppedAtImage || activeStop?.kind !== 'title' || !autoResumeRef.current) return undefined;
-        const wordCount = (activeStop.lines || []).join(' ').split(/\s+/).filter(Boolean).length;
-        const hold = TITLE_HOLD_MS + wordCount * getBaseInterval() * titleMultiplier * (activeStop.wait || 1);
+        const hold = computeTitleHoldMs(activeStop, wpm, titleMultiplier);
         const timer = setTimeout(handleContinuePastImage, hold);
         return () => clearTimeout(timer);
-    }, [isOpen, stoppedAtImage, activeStop, getBaseInterval, titleMultiplier, handleContinuePastImage]);
+    }, [isOpen, stoppedAtImage, activeStop, wpm, titleMultiplier, handleContinuePastImage]);
 
     // Reader renders this overlay unconditionally and it merely returns null
     // when closed, so closing unmounts nothing and no cleanup runs. Timers
@@ -1178,10 +1148,10 @@ const RSVPOverlay = ({
     // moment the Reader is re-displaying the saved position.
     useEffect(() => {
         if (isOpen) return;
-        clearTimeout(timerRef.current);
+        cancelPlaybackSchedule();
         clearTimeout(chapterBreakTimerRef.current);
         clearTimeout(pageNavTimerRef.current);
-    }, [isOpen]);
+    }, [isOpen, cancelPlaybackSchedule]);
 
     // Keyboard shortcuts
     useEffect(() => {
