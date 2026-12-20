@@ -41,6 +41,13 @@ const LOCAL_SAVE_EVERY = 2000;
 // This close to the end counts as listened to.
 const FINISHED_WITHIN = 30;
 const SLEEP_STEPS = [null, 15, 30, 60, 'chapter'];
+// A connection that dropped mid-book (phone switching networks, the server
+// restarting): wait this long before each new try, the last one repeating.
+const RETRY_DELAYS = [1000, 2000, 5000, 10000, 15000, 30000];
+// ...and stop trying after this long without a second of sound.
+const RETRY_FOR = 30 * 60 * 1000;
+// Playing this long again means the trouble is over.
+const RETRY_SETTLED = 30000;
 
 /** Which track holds book time `t`. */
 function trackAt(tracks, t) {
@@ -78,12 +85,25 @@ const AudioPlayer = () => {
     const lastServerSave = useRef(0);
     const sleepRef = useRef(null);
     useEffect(() => { sleepRef.current = sleep; }, [sleep]);
+    // Getting the sound back after the connection dropped.
+    const recovery = useRef({
+        active: false, // the audio element is broken and waiting to be loaded again
+        resume: false, // carry on playing once it is back
+        tries: 0,
+        since: 0, // when this run of trouble began
+        okSince: 0, // when it last started playing again
+        timer: null,
+    });
+    const everLoaded = useRef(false); // the server and the format have worked on this device
+    const wantPlay = useRef(false); // the listener's last word: playing, not paused
 
     // ---- load ---------------------------------------------------------------
     useEffect(() => {
         let cancelled = false;
         ready.current = false;
         listened.current = false;
+        clearTimeout(recovery.current.timer);
+        Object.assign(recovery.current, { active: false, resume: false, tries: 0, timer: null });
         getAudiobook(bookId).then((b) => {
             if (cancelled) return;
             const local = getLocalProgress(b.id);
@@ -179,9 +199,15 @@ const AudioPlayer = () => {
         timeRef.current = t;
         setTime(t);
         if (index === trackRef.current) {
-            audio.currentTime = t - b.tracks[index].start;
+            // Still loading (or loading again): the load goes there when it's in.
+            if (pendingSeek.current !== null || recovery.current.active) pendingSeek.current = t - b.tracks[index].start;
+            else audio.currentTime = t - b.tracks[index].start;
         } else {
-            resumeAfterLoad.current = !audio.paused;
+            const r = recovery.current;
+            // The new track loads by itself: no need for the try that was waiting.
+            clearTimeout(r.timer);
+            r.timer = null;
+            resumeAfterLoad.current = r.active ? r.resume : !audio.paused;
             pendingSeek.current = t - b.tracks[index].start;
             trackRef.current = index;
             setTrackIndex(index);
@@ -192,16 +218,74 @@ const AudioPlayer = () => {
         persist();
     }, [persist, endOfChapterAt]);
 
+    // ---- a connection that dropped ------------------------------------------------
+    /** Load the track again and go back to where the book was. */
+    const reload = useCallback(() => {
+        const audio = audioRef.current;
+        const b = bookRef.current;
+        const r = recovery.current;
+        if (!audio || !b) return;
+        clearTimeout(r.timer);
+        r.timer = null;
+        r.tries++;
+        pendingSeek.current = Math.max(0, timeRef.current - b.tracks[trackRef.current].start);
+        resumeAfterLoad.current = r.resume;
+        audio.load();
+    }, []);
+
+    // Back online, or back on screen: don't sit out the rest of the wait.
+    useEffect(() => {
+        const r = recovery.current;
+        const retryNow = () => {
+            if (r.timer) reload();
+        };
+        const onShow = () => {
+            if (document.visibilityState === 'visible') retryNow();
+        };
+        window.addEventListener('online', retryNow);
+        document.addEventListener('visibilitychange', onShow);
+        return () => {
+            window.removeEventListener('online', retryNow);
+            document.removeEventListener('visibilitychange', onShow);
+            clearTimeout(r.timer);
+        };
+    }, [reload]);
+
     const togglePlay = useCallback(() => {
         const audio = audioRef.current;
-        if (!audio || !ready.current) return;
+        if (!audio) return;
+        const r = recovery.current;
+        if (r.active) {
+            // Nothing to play or pause yet: say what should happen once it's back.
+            r.resume = !r.resume;
+            wantPlay.current = r.resume;
+            setPlaying(r.resume);
+            setBuffering(r.resume);
+            if (r.resume) {
+                listened.current = true;
+                r.tries = 0;
+                r.since = Date.now();
+                setError(null);
+                reload();
+            } else {
+                resumeAfterLoad.current = false;
+            }
+            return;
+        }
+        if (!ready.current) return;
         if (audio.paused) {
             listened.current = true;
             audio.play().catch((err) => setError(`Couldn't start playing: ${err.message}`));
         } else {
             audio.pause();
         }
-    }, []);
+    }, [reload]);
+
+    /** Playing, or meant to be once the connection is back. */
+    const wantsToPlay = () => {
+        const r = recovery.current;
+        return r.active ? r.resume : audioRef.current?.paused === false;
+    };
 
     const skip = useCallback((seconds) => seek(timeRef.current + seconds), [seek]);
 
@@ -244,7 +328,17 @@ const AudioPlayer = () => {
         const tick = setInterval(() => {
             setClock(Date.now());
             if (Date.now() >= sleep.endsAt) {
-                audioRef.current?.pause();
+                const r = recovery.current;
+                if (r.active) {
+                    // Waiting for the connection: don't start playing when it's back.
+                    r.resume = false;
+                    wantPlay.current = false;
+                    resumeAfterLoad.current = false;
+                    setPlaying(false);
+                    setBuffering(false);
+                } else {
+                    audioRef.current?.pause();
+                }
                 setSleep(null);
             }
         }, 1000);
@@ -271,6 +365,18 @@ const AudioPlayer = () => {
             pendingSeek.current = null;
         }
         ready.current = true;
+        everLoaded.current = true;
+        const r = recovery.current;
+        if (r.active) {
+            // Loading again. Whether the trouble is over shows once it has played
+            // a while: the start of a file can come from the browser's own cache.
+            r.active = false;
+            r.okSince = Date.now();
+            if (!resumeAfterLoad.current) {
+                setError(null);
+                setBuffering(false);
+            }
+        }
         if (resumeAfterLoad.current) {
             resumeAfterLoad.current = false;
             audio.play().catch(() => {});
@@ -292,9 +398,19 @@ const AudioPlayer = () => {
         }
         if (!audio.paused) {
             const now = Date.now();
+            const r = recovery.current;
+            if (r.tries && !r.active && now - r.okSince > RETRY_SETTLED) r.tries = 0;
             if (now - lastServerSave.current > SERVER_SAVE_EVERY) persist();
             else if (now - lastLocalSave.current > LOCAL_SAVE_EVERY) persist({ server: false });
         }
+    };
+
+    const onPause = () => {
+        // A connection that drops pauses the element too. That isn't the listener pausing.
+        if (audioRef.current?.error || recovery.current.active) return;
+        wantPlay.current = false;
+        setPlaying(false);
+        persist();
     };
 
     const onEnded = () => {
@@ -316,13 +432,40 @@ const AudioPlayer = () => {
     };
 
     const onAudioError = () => {
-        const err = audioRef.current?.error;
+        const audio = audioRef.current;
+        const err = audio?.error;
         if (!err) return;
-        setPlaying(false);
-        setBuffering(false);
-        setError(err.code === 4
-            ? "This browser can't play this file, or the server couldn't find it."
-            : `Playback stopped: ${err.message || 'network error'}. Check the connection and try again.`);
+        const r = recovery.current;
+        const now = Date.now();
+        if (!r.active) {
+            r.active = true;
+            // Not `audio.paused`: an element that breaks pauses itself.
+            r.resume = resumeAfterLoad.current || wantPlay.current;
+            if (!r.tries) r.since = now;
+        }
+        resumeAfterLoad.current = false;
+        // Kept on this device; the server gets it with the next save that goes through.
+        persist({ server: false });
+
+        // Code 4 from a file that never loaded here: the browser can't play it or
+        // the server doesn't have it, and asking again won't change that. After a
+        // first good load, 4 is also what a server that can't be reached looks like.
+        const hopeless = err.code === 4 && !everLoaded.current;
+        if (hopeless || now - r.since > RETRY_FOR) {
+            r.resume = false;
+            setPlaying(false);
+            setBuffering(false);
+            setError(hopeless
+                ? "This browser can't play this file, or the server couldn't find it."
+                : "Lost the connection to the server. Press play to try again.");
+            return;
+        }
+        setPlaying(r.resume);
+        setBuffering(r.resume);
+        // The first tries are quick and quiet; after that, say what's going on.
+        if (r.tries >= 3) setError("Lost the connection. Trying again...");
+        clearTimeout(r.timer);
+        r.timer = setTimeout(reload, RETRY_DELAYS[Math.min(r.tries, RETRY_DELAYS.length - 1)]);
     };
 
     // ---- lock screen, headphones, car --------------------------------------------
@@ -335,8 +478,9 @@ const AudioPlayer = () => {
         if (!('mediaSession' in navigator)) return undefined;
         const ms = navigator.mediaSession;
         const handlers = {
-            play: () => audioRef.current?.paused && actions.current.togglePlay(),
-            pause: () => !audioRef.current?.paused && actions.current.togglePlay(),
+            // While the sound is being fetched again, the element itself can't say.
+            play: () => !wantsToPlay() && actions.current.togglePlay(),
+            pause: () => wantsToPlay() && actions.current.togglePlay(),
             seekbackward: (d) => actions.current.skip(-(d?.seekOffset || SKIP_BACK)),
             seekforward: (d) => actions.current.skip(d?.seekOffset || SKIP_FORWARD),
             previoustrack: () => actions.current.prevChapter(),
@@ -580,8 +724,8 @@ const AudioPlayer = () => {
                 preload="metadata"
                 onLoadedMetadata={onLoadedMetadata}
                 onTimeUpdate={onTimeUpdate}
-                onPlay={() => setPlaying(true)}
-                onPause={() => { setPlaying(false); persist(); }}
+                onPlay={() => { wantPlay.current = true; setPlaying(true); }}
+                onPause={onPause}
                 onWaiting={() => setBuffering(true)}
                 onPlaying={() => { setBuffering(false); setError(null); }}
                 onCanPlay={() => setBuffering(false)}
