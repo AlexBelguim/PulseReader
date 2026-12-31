@@ -58,7 +58,7 @@ const AudioLibrary = ({ audiobooks, onProgressChange, onError }) => {
         .sort((a, b) => Date.parse(b.progress.updated_at || 0) - Date.parse(a.progress.updated_at || 0))[0],
     [audiobooks]);
 
-    const open = (book) => navigate(`/listen/${book.id}`);
+    const open = (book, state) => navigate(`/listen/${book.id}`, { state });
 
     const toggleFinished = async (e, book) => {
         e.stopPropagation();
@@ -163,7 +163,7 @@ const AudioLibrary = ({ audiobooks, onProgressChange, onError }) => {
             {continueWith && (
                 <motion.button
                     className="audio-continue"
-                    onClick={() => open(continueWith)}
+                    onClick={() => open(continueWith, { play: true })}
                     initial={{ opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
                 >
