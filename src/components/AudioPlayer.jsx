@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
     ArrowLeft,
@@ -59,6 +59,7 @@ function trackAt(tracks, t) {
 const AudioPlayer = () => {
     const { bookId } = useParams();
     const navigate = useNavigate();
+    const location = useLocation();
     const audioRef = useRef(null);
 
     const [book, setBook] = useState(null);
@@ -251,6 +252,23 @@ const AudioPlayer = () => {
         };
     }, [reload]);
 
+    /**
+     * Works before the file has loaded too: the browser remembers the press, and
+     * onLoadedMetadata moves to the saved position before any sound.
+     */
+    const startPlaying = useCallback(() => {
+        const audio = audioRef.current;
+        if (!audio) return;
+        listened.current = true;
+        audio.play().catch((err) => {
+            // Paused again before it had loaded, or not allowed without a press
+            // here: the play button already shows it. A broken file or
+            // connection is onAudioError's to report.
+            if (err.name === 'AbortError' || err.name === 'NotAllowedError' || audio.error) return;
+            setError(`Couldn't start playing: ${err.message}`);
+        });
+    }, []);
+
     const togglePlay = useCallback(() => {
         const audio = audioRef.current;
         if (!audio) return;
@@ -272,14 +290,18 @@ const AudioPlayer = () => {
             }
             return;
         }
-        if (!ready.current) return;
-        if (audio.paused) {
-            listened.current = true;
-            audio.play().catch((err) => setError(`Couldn't start playing: ${err.message}`));
-        } else {
-            audio.pause();
-        }
-    }, [reload]);
+        if (audio.paused) startPlaying();
+        else audio.pause();
+    }, [reload, startPlaying]);
+
+    // Opened with a play button (the library's "Continue listening"): that press
+    // starts the book. Used once, so reloading the page doesn't start it again.
+    const playOnOpen = Boolean(location.state?.play);
+    useEffect(() => {
+        if (!book || !playOnOpen) return;
+        navigate('.', { replace: true, state: null });
+        startPlaying();
+    }, [book, playOnOpen, navigate, startPlaying]);
 
     /** Playing, or meant to be once the connection is back. */
     const wantsToPlay = () => {
